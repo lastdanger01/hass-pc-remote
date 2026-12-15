@@ -1737,9 +1737,16 @@ PLAY_PS = r"""
 $ErrorActionPreference = 'SilentlyContinue'
 $out = @()
 $url = '__URL__'
-$volume = __VOLUME__
 $stopfile = '__STOPFILE__'
 $volfile = '__VOLFILE__'
+# ★ 初始音量：__VOLUME__ 為空 → 沿用音量檔（= 使用者的音量拉桿值）
+#   為什麼：廣播 / 播音樂不應該把使用者的拉桿音量覆蓋掉。
+$volume = 0.35
+if ('__VOLUME__' -ne '') {
+  try { $volume = [double]'__VOLUME__' } catch { $volume = 0.35 }
+} elseif (Test-Path $volfile) {
+  try { $v0 = [double](Get-Content -LiteralPath $volfile -Raw -ErrorAction SilentlyContinue); if ($v0 -ge 0) { $volume = $v0 } } catch {}
+}
 
 try {
   Add-Type -AssemblyName PresentationCore
@@ -1883,6 +1890,72 @@ def audio_set_volume(volume):
     ok = _remote_write_volume(vol)
     _AUDIO_STATE["volume"] = vol
     return ok, ("volume=%.2f" % vol)
+
+
+# ★ Windows 系統輸出音量（waveOut 層）
+# ★ 為什麼需要：
+#   MediaPlayer.Volume 是「應用程式音量」（第二層），
+#   真正決定喇叭響度的是「音訊端點的系統主音量」（第一層）。
+#   → 拉桿調到 100% 但系統音量很低時，使用者聽起來「沒有比較大聲」。
+#   → 提供這個端點，讓使用者可以把遠端 Windows 的系統音量一次拉高。
+# ★ waveOutSetVolume 實測可用（rc=0）；waveOutGetVolume 在 Win11 回 0xFFFFFFFF（不支援查詢），
+#   所以這裡只能寫入、不能回讀。
+SYSTEM_VOL_PS = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public class OCSysVol {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct WF {
+    public ushort wFormatTag; public ushort nChannels; public uint nSamplesPerSec;
+    public uint nAvgBytesPerSec; public ushort nBlockAlign; public ushort wBitsPerSample; public ushort cbSize;
+  }
+  [DllImport("winmm.dll")] public static extern uint waveOutOpen(out IntPtr h, uint dev, ref WF fmt, uint cb, IntPtr c, uint flags);
+  [DllImport("winmm.dll")] public static extern uint waveOutSetVolume(IntPtr h, uint v);
+  [DllImport("winmm.dll")] public static extern uint waveOutClose(IntPtr h);
+  public static uint Set(int pct) {
+    IntPtr h; WF fmt = new WF();
+    fmt.wFormatTag = 1; fmt.nChannels = 2; fmt.nSamplesPerSec = 44100;
+    fmt.wBitsPerSample = 16; fmt.nBlockAlign = 4; fmt.nAvgBytesPerSec = 44100*4;
+    uint rc = waveOutOpen(out h, 0xFFFFFFFF, ref fmt, 0, IntPtr.Zero, 0);
+    if (rc != 0) return rc;
+    uint val = (uint)(65535.0 * pct / 100.0);
+    uint rc2 = waveOutSetVolume(h, val);
+    waveOutClose(h);
+    return rc2;
+  }
+}
+'@
+$rc = [OCSysVol]::Set(__PCT__)
+Write-Output ("SYSVOL|rc=" + $rc)
+"""
+
+
+def audio_set_system_volume(pct):
+    """設定遠端 Windows 的「系統輸出音量」（0..100）。
+
+    ★ MediaPlayer.Volume（應用音量）與這個（系統主音量）是相乘的：
+      實際響度 ≈ 應用音量 × 系統音量
+    → 拉桿只管前者；後者太低時就會「100% 也沒比較大聲」。
+
+    回傳 (ok, message)。
+    """
+    try:
+        pct = int(max(0, min(100, round(float(pct)))))
+    except (TypeError, ValueError):
+        return False, "bad pct"
+    ps = SYSTEM_VOL_PS.replace("__PCT__", str(pct))
+    try:
+        if TRANSPORT == "ssh":
+            out = ssh_run("__PS__" + ps, timeout=90)
+        else:
+            out = run_ps(ps, timeout=90)
+    except Exception as e:  # noqa: BLE001
+        return False, str(e)
+    ok = "SYSVOL|rc=0" in (out or "")
+    return ok, ("system_volume=%d%%" % pct if ok else
+                ((out or "").strip()[:120] or "unknown"))
 
 
 def _remote_audio_reset(stop_path=None, volume=None):
@@ -2061,11 +2134,12 @@ def _remote_cleanup_play_scripts():
         sys.stderr.write("[pc-remote] cleanup play scripts failed: %s\n" % e)
 
 
-def audio_play(url, volume=0.35, wait=25, title=None):
+def audio_play(url, volume=None, wait=25, title=None):
     """在遠端 Windows 播放 HTTP 音檔。
 
     回傳 (ok, message, info)。
-    volume: 0.0 = 無聲（測試用），1.0 = 最大。
+    volume: 0.0 = 無聲（測試用），1.0 = 最大；None = 沿用遠端音量檔
+            （= 使用者的音量拉桿值，不覆寫）。
 
     ★ 重要：播放前一定會先停掉上一首。
       舊版每次播放都開一個新的永久行程 → 按幾次就同時播幾首。
@@ -2077,13 +2151,16 @@ def audio_play(url, volume=0.35, wait=25, title=None):
     #   原本是 audio_stop(3 趟 atexec ≈ 12.6s + sleep 1.5s) 再加
     #   _remote_write_volume(1 趟 ≈ 3.5s) → 播放前光「準備」就要 17 秒。
     #   → 合併成 _remote_audio_reset 一趟 ≈ 3.5s。
+    # ★ volume=None → 不寫遠端音量檔 → 播放器沿用使用者的拉桿音量。
+    #   （音量拉桿寫的是同一個檔案；若廣播把它覆寫成固定值，
+    #     使用者的拉桿就「對廣播不見效」—— 這正是回報的現象。）
     _remote_audio_reset(volume=volume)
     uniq = uuid.uuid4().hex[:12]
     outfile = os.path.join(REMOTE_TEMP, "oc_play_%s.txt" % uniq)
     local_out = "/tmp/oc_play_%s.ps1" % uniq
     remote_ps = os.path.join(REMOTE_TEMP, "oc_play_%s.ps1" % uniq)
     ps = (PLAY_PS.replace("__URL__", url.replace("'", "''"))
-          .replace("__VOLUME__", str(float(volume)))
+          .replace("__VOLUME__", "" if volume is None else str(float(volume)))
           .replace("__STOPFILE__", STOP_FLAG)
           .replace("__VOLFILE__", VOL_FILE)
           .replace("__SELFPATH__", remote_ps)
@@ -2591,7 +2668,7 @@ def resolve_ha_media(media_id):
     return True, HA_BASE.rstrip("/") + path
 
 
-def broadcast_tts(text, engine="tts.edge_tts", volume=0.35):
+def broadcast_tts(text, engine="tts.edge_tts", volume=None):
     """把一段文字用 HA 的 TTS 轉成音檔，在遠端喇叭廣播。
 
     回傳 (ok, message)。
@@ -2772,12 +2849,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             ensure_ascii=False), "application/json")
                         return
                     url = resolved
-                vol = q.get("volume", ["0.35"])[0]
-                try:
-                    vol = float(vol)
-                except ValueError:
-                    vol = 0.35
-                vol = max(0.0, min(1.0, vol))
+                # ★ volume 缺省 → None → 不覆寫遠端音量檔
+                #   → 播放器沿用使用者的音量拉桿值。
+                vol_raw = (q.get("volume", [""])[0] or "").strip()
+                vol = None
+                if vol_raw:
+                    try:
+                        vol = float(vol_raw)
+                    except ValueError:
+                        vol = None
+                    if vol is not None:
+                        vol = max(0.0, min(1.0, vol))
                 ok, msg, info = audio_play(url, volume=vol)
                 self._send(200 if ok else 500,
                            json.dumps({"ok": ok, "message": msg,
@@ -2802,6 +2884,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
                            json.dumps({"ok": ok, "message": msg},
                                       ensure_ascii=False),
                            "application/json")
+            elif path == "/audio/system-volume":
+                # ★ 設定遠端 Windows 的系統輸出音量（0..100）
+                #   → MediaPlayer.Volume（應用音量）之外的那一層
+                raw = (q.get("pct", [""])[0] or "").strip()
+                if not raw:
+                    self._send(400, "missing pct\n")
+                    return
+                try:
+                    pct = float(raw)
+                except ValueError:
+                    self._send(400, "bad pct\n")
+                    return
+                ok, msg = audio_set_system_volume(pct)
+                self._send(200 if ok else 500,
+                           json.dumps({"ok": ok, "message": msg},
+                                      ensure_ascii=False),
+                           "application/json")
             elif path == "/audio/broadcast":
                 # ★ 廣播：文字 → HA TTS → 遠端喇叭
                 text = (q.get("text", [""])[0] or "").strip()
@@ -2809,12 +2908,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self._send(400, "missing text\n")
                     return
                 engine = q.get("engine", ["tts.edge_tts"])[0] or "tts.edge_tts"
-                vol = q.get("volume", ["0.35"])[0]
-                try:
-                    vol = float(vol)
-                except ValueError:
-                    vol = 0.35
-                vol = max(0.0, min(1.0, vol))
+                # ★ 同上：缺省 → None → 沿用拉桿音量
+                vol_raw = (q.get("volume", [""])[0] or "").strip()
+                vol = None
+                if vol_raw:
+                    try:
+                        vol = float(vol_raw)
+                    except ValueError:
+                        vol = None
+                    if vol is not None:
+                        vol = max(0.0, min(1.0, vol))
                 ok, msg = broadcast_tts(text, engine=engine, volume=vol)
                 self._send(200 if ok else 500,
                            json.dumps({"ok": ok, "message": msg},
