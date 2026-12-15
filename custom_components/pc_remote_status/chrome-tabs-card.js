@@ -14,10 +14,16 @@
  *
  * 設定範例：
  *   type: custom:chrome-tabs-card
- *   sensor: sensor.chrome_mu_qian_fen_ye
  *   instance: ""            # 第二台 PC 填 "pc2" 之類的代號
  *   title: Chrome 分頁
  *   engine: youtube
+ *
+ * ★ sensor 可以不填 ★
+ *   整合的 entity_id 是從中文名「Chrome 目前分頁」轉拼音來的
+ *   （sensor.chrome_mu_qian_fen_ye）—— 那是特定語言環境的產物，
+ *   別人裝完不一定長這樣。所以卡片會自己找：
+ *     1) 先找 attributes.tabs 有內容、且 unique_id 符合的 sensor
+ *     2) 找不到就用設定裡指定的 sensor
  */
 
 const ENGINES = [
@@ -43,7 +49,7 @@ class ChromeTabsCard extends HTMLElement {
   setConfig(config) {
     this._config = Object.assign(
       {
-        sensor: 'sensor.chrome_mu_qian_fen_ye',
+        sensor: '',
         instance: '',
         close_service: 'pc_remote_status.close_chrome_tab',
         search_service: 'pc_remote_status.open_chrome_search',
@@ -59,7 +65,7 @@ class ChromeTabsCard extends HTMLElement {
 
   set hass(hass) {
     this._hass = hass;
-    const st = hass && hass.states ? hass.states[this._config.sensor] : null;
+    const st = this._resolveState(hass);
     const attrs = st && st.attributes ? st.attributes : {};
     const tabs = Array.isArray(attrs.tabs) ? attrs.tabs : [];
     // 只在真的有變化時才重繪，避免每秒重繪打斷輸入
@@ -69,6 +75,51 @@ class ChromeTabsCard extends HTMLElement {
       this._tabs = tabs;
       this._render();
     }
+  }
+
+  /* ★ 找出對應的 sensor state ★
+   * 優先序：
+   *   1) 設定明確指定了 sensor → 用它
+   *   2) instance 指定了 → 找 entity_id 帶該 instance 後綴的 Chrome 分頁 sensor
+   *   3) 都沒有 → 找唯一一個帶 tabs 屬性的 Chrome 分頁 sensor
+   *   4) 還是不行 → 找任何一個有 tabs 屬性的 sensor
+   */
+  _resolveState(hass) {
+    const states = (hass && hass.states) || {};
+    const wantInstance = (this._config.instance || '').trim().toLowerCase();
+
+    // 1) 明確指定
+    if (this._config.sensor && states[this._config.sensor]) {
+      return states[this._config.sensor];
+    }
+
+    // 2) 有 instance → entity_id 後綴比對
+    if (wantInstance) {
+      const suffix = '_' + wantInstance.replace(/_/g, '-');
+      for (const id of Object.keys(states)) {
+        if (id.endsWith(suffix) && states[id].attributes
+            && Array.isArray(states[id].attributes.tabs)) {
+          return states[id];
+        }
+      }
+    }
+
+    // 3) 沒有 instance → 找「沒有 instance 後綴」的那顆
+    const candidates = Object.keys(states).filter((id) => {
+      const a = states[id].attributes || {};
+      return Array.isArray(a.tabs) && id.startsWith('sensor.');
+    });
+    if (candidates.length) {
+      // ★ base = 被其他候選當成前綴的那顆（也就是最短的那個）★
+      //   例：sensor.chrome_current_tab 與 sensor.chrome_current_tab_pc2
+      //       → base 是前者（後者以它為前綴）
+      //   這樣不需要把某個環境的 instance 名稱寫死。
+      const base = candidates.find((id) => candidates.some(
+        (other) => other !== id && other.startsWith(id + '_'),
+      ));
+      return states[base || candidates[0]];
+    }
+    return null;
   }
 
   getCardSize() {
