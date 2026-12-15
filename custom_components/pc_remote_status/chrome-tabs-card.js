@@ -126,6 +126,27 @@ class ChromeTabsCard extends HTMLElement {
     return Math.max(3, Math.min(12, this._tabs.length + 4));
   }
 
+  /* ★ 選用哪個服務來關分頁 ★
+   * 優先用整合的服務（pc_remote_status.close_chrome_tab）。
+   * 若整合服務不存在（整合版本舊、或模組被快取住）→ 退回 rest_command。
+   *
+   * ★ 為什麼需要 fallback：
+   *   HA 的 loader 只在「該模組還沒被 import 過」時才重新讀檔。
+   *   → 改了整合的 .py 之後，reload config entry 不會換掉已載入的模組
+   *   → 舊版 schema（title 必填、沒有 index）會繼續生效
+   *   → 卡片傳 index 進去被丟掉 → 「按打叉關不了網頁」。
+   *   rest_command 是 HA 原生、reload 服務清單就生效 → 保底能用。
+   */
+  _pickCloseService() {
+    const configured = this._config.close_service;
+    if (configured) return configured;
+    const svcs = this._hass && this._hass.services;
+    if (svcs && svcs.pc_remote_status && svcs.pc_remote_status.close_chrome_tab) {
+      return 'pc_remote_status.close_chrome_tab';
+    }
+    return 'rest_command.close_chrome_tab';
+  }
+
   async _call(domain, service, data) {
     if (!this._hass) return;
     // ★ instance：多台 PC 時要帶上，否則服務預設只作用第一台
@@ -162,8 +183,11 @@ class ChromeTabsCard extends HTMLElement {
   }
 
   _closeTab(index) {
-    const domain = this._config.close_service.split('.')[0];
-    const service = this._config.close_service.split('.').slice(1).join('.');
+    const configured = this._pickCloseService();
+    const domain = configured.split('.')[0];
+    const service = configured.split('.').slice(1).join('.');
+    // ★ title 留空字串、index 給實際序號 ★
+    //   兩種服務都吃 index；rest_command 的 title 預設值是空字串 → 不用給。
     this._call(domain, service, { index: index, title: '' });
   }
 

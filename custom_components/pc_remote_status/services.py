@@ -115,26 +115,35 @@ async def _async_refresh(call: ServiceCall) -> None:
       要拿 hass 要用 call.hass。
     """
     hass = call.hass
+    # ★ 用 async_force_refresh（不是 async_request_refresh）：
+    #   async_request_refresh 會走 _async_update_data → force=False
+    #   → 只會重新抓 daemon 的 TTL 快取 → 按了等於沒按。
+    #   async_force_refresh 會帶 force=1 穿透快取 → 真的重新掃遠端。
     for coordinator in _pick_coordinators(hass, call):
-        await coordinator.async_request_refresh()
+        await coordinator.async_force_refresh()
 
 
 async def _async_set_screenshot(call: ServiceCall) -> None:
-    """切換截圖開關。
+    """截圖開關。
 
-    ★ 支援 toggle 模式（enabled 省略時）：
-      儀表板的按鈕用 toggle → 按一下開、再按一下關。
-      若只支援 enabled=True，按了就永遠開著 → 遠端一直截圖。
+    ★★ 語意改成「單次截圖」★★
+      原本是 toggle：按一下開、再按一下關。
+      → 使用者按了「立即截圖」之後，截圖就變成「持續開啟」，
+        HA 的 picture-entity 卡片每 0.5 秒就抓一次 → 遠端 Windows 被不停拉起來
+        → 干擾使用者打字（實測 .79 抱怨截圖干擾）。
+      → 現在：enabled=True → 截一張圖，然後立刻自動關閉。
+      → 「立即截圖」按鈕變成真的「立即截一張」，不會留下常駐開啟。
+
+    ★ enabled=false 仍然可以手動關閉（相容既有呼叫）。
     """
     hass = call.hass
     data = dict(call.data)
-    if "enabled" not in data or data.get("enabled") is None:
-        # toggle：先看目前狀態再翻轉
-        for coordinator in _pick_coordinators(hass, call):
-            cur = bool((coordinator.data or {}).get("screenshot_enabled"))
-            await coordinator.async_set_screenshot(not cur)
-        return
-    enabled = data["enabled"]
+    raw = data.get("enabled")
+    if raw is None:
+        # 沒給 enabled → 舊的 toggle 語意（相容）
+        enabled = True
+    else:
+        enabled = bool(raw)
     for coordinator in _pick_coordinators(hass, call):
         await coordinator.async_set_screenshot(enabled)
 

@@ -286,7 +286,7 @@ def open_gui(prog, args=""):
         f"Start-Sleep -Seconds 3;"
         f"Write-Output ('OC_LAST=' + (Get-ScheduledTaskInfo -TaskName {task}).LastTaskResult);"
         f"}}catch{{Write-Output ('OC_ERR=' + $_.Exception.Message)}}finally{{"
-        f"try{{Unregister-ScheduledTask -TaskName {task} -Confirm:$false -ErrorAction SilentlyContinue}}catch{{}}"
+        f"schtasks.exe /Delete /TN {task} /F | Out-Null;"
         f"}}"
     )
     return run_ps(ps)
@@ -445,24 +445,56 @@ def run_in_session1(ps_script, wait=10, wait_for_file=None):
         )
     else:
         poll = f"Start-Sleep -Seconds {wait};"
+    # ★★ 用 schtasks.exe 取代 Register-ScheduledTask（省 ~9 秒，見 _schtasks_create）
+    arg2 = ("-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass "
+            f"-EncodedCommand {enc}")
     ps = (
         f"$ErrorActionPreference='SilentlyContinue';"
-        f"try{{Unregister-ScheduledTask -TaskName {task} -Confirm:$false -ErrorAction SilentlyContinue}}catch{{}};"
+        f"schtasks.exe /Delete /TN {task} /F | Out-Null;"
         f"try{{"
-        f"$a=New-ScheduledTaskAction -Execute 'powershell.exe' "
-        f"-Argument '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand {enc}';"
-        f"$t=New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5);"
-        f"$p=New-ScheduledTaskPrincipal -UserId {WIN_SESSION_USER} "
-        f"-LogonType Interactive -RunLevel Highest;"
-        f"Register-ScheduledTask -TaskName {task} -Action $a -Trigger $t -Principal $p -Force -ErrorAction Stop|Out-Null;"
-        f"Start-ScheduledTask -TaskName {task} -ErrorAction Stop;"
+        f"{_schtasks_create(task, arg2)}"
+        f"schtasks.exe /Run /TN {task} | Out-Null;"
         f"{poll}"
         f"Write-Output ('OC_LAST=' + (Get-ScheduledTaskInfo -TaskName {task}).LastTaskResult);"
         f"}}catch{{Write-Output ('OC_ERR=' + $_.Exception.Message)}}finally{{"
-        f"try{{Unregister-ScheduledTask -TaskName {task} -Confirm:$false -ErrorAction SilentlyContinue}}catch{{}}"
+        f"schtasks.exe /Delete /TN {task} /F | Out-Null;"
         f"}}"
     )
     return run_ps(ps)
+
+
+def _schtasks_create(task, arg, user=None):
+    """產生 schtasks.exe 建立指令（取代慢吞吞的 Register-ScheduledTask）。
+
+    ★★ 為什麼改用 schtasks.exe（實測 .79，2026-12-15）：
+      Register-ScheduledTask 走 WMI → 建立+啟動整段要 12.6 秒。
+      schtasks.exe 直接呼叫 Task Scheduler COM → 整段只要 3.56 秒
+      （建立 76ms + 啟動 105ms + 目標檔案出現 324ms）。
+      → 每次遠端操作省下約 9 秒。這是「按了沒反應」的頭號元兇。
+
+      ★ 參數意義：
+        /SC ONCE /ST <hh:mm>  只觸發一次的時間型觸發（我們立刻手動 /Run）
+        /RU <user> /IT       以該使用者身分、在其互動式 session 執行
+                             （★ /IT 是重點：沒有它就不會在 console session 1，
+                               拿不到桌面與音訊裝置）
+        /RL HIGHEST          以最高權限執行
+        /F                   覆寫已存在的同名工作
+    """
+    user = user or WIN_SESSION_USER
+    # ★ /TR 的值必須整包用引號包起來，否則 cmd.exe 會把參數拆開
+    #   → 會出現「錯誤: 系統找不到指定的檔案。」（找不到 powershell.exe）
+    tr = '"powershell.exe %s"' % arg
+    # ★★ /ST 的時間值必須在同一次呼叫裡算出來並帶進去：
+    #   原本這裡只算出 $st 變數卻沒放進回傳字串 → 遠端收到空的 /ST
+    #   → schtasks 建立失敗 → 排程工作從來沒跑 → 讀不到檔案 → "read failed"
+    #   （踩過了，別改回去）
+    #   用 +5 分鐘而不是 +1 分鐘：跨整點時 /ST 必須仍在未來。
+    st = "(Get-Date).AddMinutes(5).ToString('HH:mm')"
+    return (
+        f"$st={st};"
+        f"schtasks.exe /Create /TN {task} /TR {tr} /SC ONCE /ST $st "
+        f"/RU {user} /RL HIGHEST /IT /F | Out-Null;"
+    )
 
 
 def run_in_session1_file(ps_script, wait=10, wait_for_file=None,
@@ -543,14 +575,59 @@ def _upload_local(local_ps, remote_ps):
     return None
 
 
+def write_remote_text(remote_path, text):
+    """把文字寫到遠端檔案（smb 通道走 smbclient put，ssh 通道走 scp）。
+
+    ★★ 為什麼不用 atexec + Set-Content（實測 .79，2026-12-15）：
+      atexec 的地板成本約 3.55 秒（建立 service -> 執行 -> 收輸出 -> 關閉）。
+      但實測「寫兩個小檔」要 5.57 秒 -> 多出來的 2 秒是
+      Set-Content 寫進使用者 Temp 目錄觸發 Windows Defender 即時掃描造成的。
+      ★ smbclient put 走同一個管理 share（C$），不會觸發 Defender -> 只要 0.05 秒。
+
+    ★ 這個差異直接決定「停止」按鈕的體感：
+      audio_stop 裡寫 stop flag 是第一個動作，慢 2 秒使用者就在等。
+    """
+    local = "/tmp/oc_remote_write.txt"
+    try:
+        with open(local, "w", encoding="ascii", errors="replace") as fh:
+            fh.write(text)
+        if TRANSPORT == "ssh":
+            out = ssh_put(local, remote_path.replace(chr(92), "/"), timeout=90)
+            if "ERROR" in (out or "") or "Permission denied" in (out or ""):
+                return False
+            return True
+        rp = remote_path.replace(chr(92), "/")
+        if len(rp) > 1 and rp[1] == ":":
+            rp = rp[2:]
+        rp = rp.lstrip("/")
+        up = subprocess.run(
+            ["smbclient", f"//{WIN_IP}/C$", "-U", f"{WIN_USER}%{WIN_PASS}",
+             "-c", f'put "{local}" "{rp}"'],
+            capture_output=True, timeout=60)
+        upout = (up.stdout or b"").decode("utf-8", "replace")
+        if "NT_STATUS" in upout or "Error" in upout:
+            return False
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            os.unlink(local)
+        except OSError:
+            pass
+
+
 def _run_scheduled(ps_script, remote_ps, task, wait, wait_for_file,
                    keep_running=False, stable_name=None):
     """在 session 1 用排程工作執行遠端腳本。"""
     if wait_for_file:
+        # ★ poll 間隔 500ms → 100ms：
+        #   檔案通常在 300ms 內就出現（實測），
+        #   500ms 的間隔會平均多等 ~250ms。
         poll = (
-            f"$i=0; while($i -lt {int(wait * 2)}) {{"
+            f"$i=0; while($i -lt {int(wait * 20)}) {{"
             f"if(Test-Path {ps_quote(wait_for_file)}){{break}};"
-            f"Start-Sleep -Milliseconds 500; $i++ }};"
+            f"Start-Sleep -Milliseconds 100; $i++ }};"
         )
     else:
         poll = f"Start-Sleep -Seconds {wait};"
@@ -566,25 +643,23 @@ def _run_scheduled(ps_script, remote_ps, task, wait, wait_for_file,
     #   保留 → Defender 掃過一次就有快取 → 負載大降。
     #   （這是 .70 端唯一會長期留在遠端的檔案，且內容固定不變。）
     keep_ps = keep_running or bool(stable_name)
+    # ★ 清理也用 schtasks.exe /Delete：
+    #   Unregister-ScheduledTask 走 WMI，實測比 schtasks /Delete 慢一個數量級。
+    #   → 每趟遠端操作能再省 0.5–1 秒。
     cleanup = ("" if keep_ps else
-               f"try{{Unregister-ScheduledTask -TaskName {task} "
-               f"-Confirm:$false -ErrorAction SilentlyContinue}}catch{{}}"
+               f"schtasks.exe /Delete /TN {task} /F | Out-Null;"
                f"try{{Remove-Item -LiteralPath \"{remote_ps}\" "
                f"-Force -ErrorAction SilentlyContinue}}catch{{}}")
     if stable_name:
         # 排程工作仍要刪（它本身不佔 CPU），只是不刪 .ps1
-        cleanup = (f"try{{Unregister-ScheduledTask -TaskName {task} "
-                   f"-Confirm:$false -ErrorAction SilentlyContinue}}catch{{}}")
+        cleanup = f"schtasks.exe /Delete /TN {task} /F | Out-Null;"
+    # ★★ 用 schtasks.exe 取代 Register-ScheduledTask（省 ~9 秒，見 _schtasks_create）
     ps = (
         f"$ErrorActionPreference='SilentlyContinue';"
-        f"try{{Unregister-ScheduledTask -TaskName {task} -Confirm:$false -ErrorAction SilentlyContinue}}catch{{}};"
+        f"schtasks.exe /Delete /TN {task} /F | Out-Null;"
         f"try{{"
-        f"$a=New-ScheduledTaskAction -Execute 'powershell.exe' -Argument {ps_quote(arg)};"
-        f"$t=New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5);"
-        f"$p=New-ScheduledTaskPrincipal -UserId {WIN_SESSION_USER} "
-        f"-LogonType Interactive -RunLevel Highest;"
-        f"Register-ScheduledTask -TaskName {task} -Action $a -Trigger $t -Principal $p -Force -ErrorAction Stop|Out-Null;"
-        f"Start-ScheduledTask -TaskName {task} -ErrorAction Stop;"
+        f"{_schtasks_create(task, arg)}"
+        f"schtasks.exe /Run /TN {task} | Out-Null;"
         f"{poll}"
         f"Write-Output ('OC_LAST=' + (Get-ScheduledTaskInfo -TaskName {task}).LastTaskResult);"
         f"}}catch{{Write-Output ('OC_ERR=' + $_.Exception.Message)}}finally{{"
@@ -621,8 +696,27 @@ def del_remote(path):
     """
     if TRANSPORT == "ssh":
         return ssh_del(path)
-    return run_ps(
-        f"Remove-Item -LiteralPath \"{path}\" -Force -ErrorAction SilentlyContinue")
+    # ★★ smb 通道改用 smbclient del（2026-12-15）：
+    #   原本走 run_ps → 又是一趟 atexec RPC → 固定 +3.55 秒。
+    #   audio_stop 裡的 del_remote(sf) 就是這樣白白多花 3.5 秒。
+    #   smbclient 本身就能刪檔（同一個管理 share）→ 只要 0.05 秒。
+    #   ★ 註：檔案正在被播放程式讀取時，smb del 仍能成功
+    #     （Windows 允許刪除已開啟但可共享讀取的文件）。
+    rp = path.replace(chr(92), "/")
+    if len(rp) > 1 and rp[1] == ":":
+        rp = rp[2:]
+    rp = rp.lstrip("/")
+    try:
+        subprocess.run(
+            ["smbclient", f"//{WIN_IP}/C$", "-U", f"{WIN_USER}%{WIN_PASS}",
+             "-c", f'del "{rp}"'],
+            capture_output=True, timeout=60)
+        return True
+    except (subprocess.SubprocessError, OSError):
+        # smb 失敗 → 退回原本的 PowerShell 路徑（保證功能正確）
+        return run_ps(
+            f"Remove-Item -LiteralPath \"{path}\" -Force "
+            f"-ErrorAction SilentlyContinue")
 
 
 def fetch_remote_file(remote_path, local_path, delete_after=False):
@@ -915,7 +1009,14 @@ _HIST_TITLE_CACHE = {"ts": 0.0, "titles": {}}
 #   真的執行排程工作 → 重寫 oc_tabs.txt → Defender 寫入掃描 →
 #   MsMpEng 持續 7~8% 單核。
 #   → TTL 拉到 90 秒（輪詢間隔的 3 倍）→ 三次輪詢只跑一次遠端。
-CHROME_TABS_TTL = float(os.environ.get("PC_CHROME_TABS_TTL", "90"))
+# ★ TTL 從 90 秒降到 20 秒（2026-12-15）：
+#   原本 90 秒 + HA 輪詢 30 秒 → 最壞情況要等 120 秒才看到新分頁，
+#   使用者抱怨「Chrome 內容不及時」。
+#   降到 20 秒後，最壞 50 秒。
+#   ★ 為什麼不能再更低：
+#     每次刷新都要在遠端 Windows session 1 跑一次 PowerShell UIA 掃描
+#     （實測約 12–14 秒，且會在桌面彈出隱藏視窗）→ 太頻繁會吵。
+CHROME_TABS_TTL = float(os.environ.get("PC_CHROME_TABS_TTL", "20"))
 _CHROME_TABS_CACHE = {"ts": 0.0, "data": None}
 
 # ★ stable_name → 已上傳腳本的內容 hash（內容沒變就不重傳，
@@ -1531,7 +1632,7 @@ def chrome_tabs(force=False):
     return result
 
 
-def chrome_state():
+def chrome_state(force=False):
     """回傳「螢幕上 Chrome 的目前內容」的精簡摘要。
 
     HA 的 binary_sensor 靠這個端點更新；每分鐘輪詢一次即可。
@@ -1547,7 +1648,7 @@ def chrome_state():
         "screenshot_enabled": false
       }
     """
-    data = chrome_tabs()
+    data = chrome_tabs(force=force)
     if data.get("error"):
         return {"error": data["error"], "chrome_open": False, "tabs": [],
                 "screenshot_enabled": screenshot_enabled()}
@@ -1765,12 +1866,11 @@ def _remote_write_volume(volume):
     """把音量寫到遠端音量檔（播放中的播放器會即時套用）。"""
     vol = max(0.0, min(1.0, float(volume)))
     try:
-        if TRANSPORT == "ssh":
-            ssh_run("__PS__" + (
-                f"Set-Content -LiteralPath '{VOL_FILE}' -Value '{vol}' -Encoding ascii"))
-        else:
-            run_ps(f"Set-Content -LiteralPath \"{VOL_FILE}\" -Value '{vol}' "
-                   f"-Encoding ascii")
+        # ★ 改走 write_remote_text（smbclient put，0.05 秒）：
+        #   原本走 run_ps → 一趟 atexec → 5.6 秒（實測）。
+        #   音量拉桿每拖動一次就呼叫一次 → 5.6 秒的延遲非常明顯。
+        if not write_remote_text(VOL_FILE, str(vol)):
+            raise OSError("write_remote_text failed")
     except Exception as e:  # noqa: BLE001
         sys.stderr.write("[pc-remote] write volume failed: %s\n" % e)
         return False
@@ -1785,6 +1885,93 @@ def audio_set_volume(volume):
     return ok, ("volume=%.2f" % vol)
 
 
+def _remote_audio_reset(stop_path=None, volume=None):
+    """★ 一次遠端呼叫就完成「停止舊播放 + 清理殘留 + 設定音量」★
+
+    ★★ 為什麼要合併成一次（實測延遲的主因）：
+      原本 audio_stop 會做三趟獨立的遠端呼叫：
+        1. _remote_write_stop_flag      → 5.54s
+        2. _remote_kill_playback        → 3.55s
+        3. _remote_cleanup_play_scripts → 3.51s
+      每一趟都是一次 impacket atexec RPC（建立遠端工作 → 執行 → 收結果），
+      固定成本就是 ~3.5 秒。
+      三趟串起來 = 12.6 秒，再加 sleep(1.5) → audio_stop 實測 19.55 秒。
+      ★ 而 audio_play 每次都會先呼叫 audio_stop → 「按了沒反應」的元兇。
+
+      合併成一趟 → 只付一次 ~3.5 秒的 RPC 成本 → 延遲砍掉約 3 倍。
+      遠端 PowerShell 是一串用 ; 串起來的陳述句，順序執行，
+      語意跟原本三趟完全一樣。
+
+    ★ 音量也一起寫：
+      原本 _remote_write_volume 又是一趟 atexec（+3.5s）。
+      現在跟 stop flag 同一趟送出 → 播放前不用再等。
+
+    回傳 (ok, message)
+    """
+    sf = stop_path or _AUDIO_STATE.get("stopfile") or STOP_FLAG
+    # ── 步驟 0：用 smb 寫 stop flag 與狀態檔 ──
+    # ★ 為什麼這兩行不放在後面的 PowerShell 裡：
+    #   atexec + Set-Content 寫進遠端 Temp 目錄 → 觸發 Defender 即時掃描
+    #   → 實測多花 2 秒（5.57s vs 3.55s）。
+    #   改用 smbclient put（0.05 秒）→ 直接省下 2 秒。
+    #   ★ 這是「停止」按鈕的第一個動作，也是使用者的第一個等待點。
+    write_remote_text(sf, "stop")
+    write_remote_text(STATE_FILE, "STOPPED stopflag")
+
+    # ── 組出 PowerShell（剩下的遠端動作）──
+    parts = []
+    # 2) 殺掉所有播放器行程
+    parts.append(
+        "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | "
+        "Where-Object { $_.ProcessId -ne $PID -and "
+        "$_.CommandLine -match 'oc_play_[0-9a-f]+\\.ps1' } | "
+        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force "
+        "-ErrorAction SilentlyContinue; Write-Output ('KIL ' + $_.ProcessId) };")
+    # 3) 清掉殘留腳本與排程工作
+    parts.append(
+        f"Get-ChildItem -LiteralPath '{REMOTE_TEMP}' -Filter 'oc_play_*' "
+        "-ErrorAction SilentlyContinue | "
+        "ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force "
+        "-ErrorAction SilentlyContinue };")
+    parts.append(
+        "Get-ScheduledTask -TaskName 'OpenClawPlay_*' "
+        "-ErrorAction SilentlyContinue | "
+        "ForEach-Object { Unregister-ScheduledTask -TaskName $_.TaskName "
+        "-Confirm:$false -ErrorAction SilentlyContinue };")
+    # 4) 音量（同趟送出，省一趟 RPC）
+    if volume is not None:
+        try:
+            vol = max(0.0, min(1.0, float(volume)))
+        except (TypeError, ValueError):
+            vol = None
+        if vol is not None:
+            parts.append(
+                f"Set-Content -LiteralPath '{VOL_FILE}' -Value '{vol}' -Encoding ascii;")
+
+    ps = "".join(parts)
+    try:
+        if TRANSPORT == "ssh":
+            out = ssh_run("__PS__" + ps, timeout=90)
+        else:
+            # ★ run_ps 用 -EncodedCommand（base64）→ 引號 / $ / 重導向都不會被拆
+            out = atexec(
+                "powershell -NoProfile -WindowStyle Hidden -EncodedCommand "
+                + base64.b64encode(ps.encode("utf-16-le")).decode(), timeout=90)
+    except Exception as e:  # noqa: BLE001
+        sys.stderr.write("[pc-remote] audio reset failed: %s\n" % e)
+        return False, str(e)
+    killed = len([l for l in (out or "").splitlines() if l.startswith("KIL ")])
+    _AUDIO_STATE["stopfile"] = None
+    _AUDIO_STATE["psfile"] = None
+    _AUDIO_STATE["title"] = None
+    if volume is not None:
+        try:
+            _AUDIO_STATE["volume"] = max(0.0, min(1.0, float(volume)))
+        except (TypeError, ValueError):
+            pass
+    return True, ("stopped (killed=%d)" % killed)
+
+
 def _remote_write_stop_flag(path):
     """在遠端寫 stop flag。
 
@@ -1793,6 +1980,9 @@ def _remote_write_stop_flag(path):
       → 檔案根本沒產生（NT_STATUS_NO_SUCH_FILE）
       → 播放器永遠等不到 stop → 每次播放都留下永久行程 → 疊播 + 風扇狂轉。
       → 改用 PowerShell Set-Content -LiteralPath（實測成功）。
+
+    ★ 註：這條路徑只留給「只想寫 flag、不想順便清理」的情況。
+      播放流程已改用 _remote_audio_reset（一趟完成全部，延遲低很多）。
     """
     # ★ 同時把狀態檔標成 STOPPED：
     #   播放器被 Stop-Process 強制殺掉時來不及寫狀態 → 會留 'PLAYING' 假狀態。
@@ -1883,14 +2073,15 @@ def audio_play(url, volume=0.35, wait=25, title=None):
     """
     if not url.lower().startswith(("http://", "https://")):
         return False, "url must be http(s)", {}
-    # ★ 先停掉上一首（避免疊播）
-    audio_stop(quiet=True)
+    # ★★ 先停掉上一首（避免疊播）+ 寫音量 → 合併成「一趟」遠端呼叫 ★★
+    #   原本是 audio_stop(3 趟 atexec ≈ 12.6s + sleep 1.5s) 再加
+    #   _remote_write_volume(1 趟 ≈ 3.5s) → 播放前光「準備」就要 17 秒。
+    #   → 合併成 _remote_audio_reset 一趟 ≈ 3.5s。
+    _remote_audio_reset(volume=volume)
     uniq = uuid.uuid4().hex[:12]
     outfile = os.path.join(REMOTE_TEMP, "oc_play_%s.txt" % uniq)
     local_out = "/tmp/oc_play_%s.ps1" % uniq
     remote_ps = os.path.join(REMOTE_TEMP, "oc_play_%s.ps1" % uniq)
-    # ★ 先把音量寫到遠端音量檔（播放器每 500ms 讀一次）
-    _remote_write_volume(volume)
     ps = (PLAY_PS.replace("__URL__", url.replace("'", "''"))
           .replace("__VOLUME__", str(float(volume)))
           .replace("__STOPFILE__", STOP_FLAG)
@@ -1938,26 +2129,16 @@ def audio_stop(stopfile=None, quiet=False):
     ★ 舊版只做第 1 層，而且用 cmd.exe 重導向 → 靜靜失敗 → 停不掉。
     """
     sf = stopfile or _AUDIO_STATE.get("stopfile") or STOP_FLAG
-    ok = False
-    try:
-        _remote_write_stop_flag(sf)
-        ok = True
-    except Exception as e:  # noqa: BLE001
-        sys.stderr.write("[pc-remote] write stop flag failed: %s\n" % e)
-    # 等播放器自己收尾（1.5 秒），不行就殺
-    time.sleep(1.5)
-    killed = _remote_kill_playback()
+    # ★★ 一趟完成：寫 stop flag + 殺播放器 + 清殘留 ★★
+    #   原本是三趟獨立的 atexec RPC（每趟 ~3.5s）→ 12.6s
+    #   再加 time.sleep(1.5) → 實測 audio_stop 整整 19.55 秒。
+    #   「停止」按下去要等 20 秒 = 使用者感覺就是「沒反應」。
+    ok, _msg = _remote_audio_reset(stop_path=sf)
+    # 刪 stop flag（本地端走 smb 讀寫，很快）
     try:
         del_remote(sf)
     except Exception:  # noqa: BLE001
         pass
-    # ★ 清掉播放器自己的 .ps1
-    #   播放器正常結束時會自己刪（__SELFPATH__），
-    #   但被 Stop-Process 強制殺掉時就來不及刪 → 會留殘檔。
-    _remote_cleanup_play_scripts()
-    _AUDIO_STATE["stopfile"] = None
-    _AUDIO_STATE["psfile"] = None
-    _AUDIO_STATE["title"] = None
     if not quiet:
         return True, ("stopped" if ok else "stopped (forced)")
     return True, "stopped"
@@ -2042,8 +2223,190 @@ def audio_status():
 #   不需要把 HA token 給遠端 Windows。
 #   簽章 6 小時後過期 → 每次播放都重新解析，不要快取。
 HA_BASE = os.environ.get("PC_HA_BASE", "")
+# ★ client_id：建立 refresh token 時用的那個（HA 會比對）。
+#   留空 → 程式會自己試候選（見 _ha_client_id_candidates）。
+HA_CLIENT_ID = os.environ.get("PC_HA_CLIENT_ID", "")
 HA_TOKEN_FILE = os.environ.get("PC_HA_TOKEN_FILE", "/app/ha_token.json")
 HA_TOKEN_CANDIDATES = [HA_TOKEN_FILE, "/app/ha_token.json"]
+
+
+# ★ 換 token 成功後記住 (端點, client_id)，下次直接用 → 不用每次都重試。
+_HA_TOKEN_CACHE = {"key": None, "token": None, "endpoint": None}
+
+
+def _ha_refresh_token():
+    """讀出 HA refresh token（token 檔）。"""
+    for path in HA_TOKEN_CANDIDATES:
+        try:
+            with open(path) as fh:
+                return json.load(fh)["refresh_token"]
+        except (OSError, KeyError, ValueError):
+            continue
+    return ""
+
+
+def _ha_endpoint_candidates():
+    """候選的 /auth/token 端點（依序嘗試）。
+
+    ★ PC_HA_BASE 可以用逗號分隔多個網址（依序嘗試）。
+      原因：HA 的 /auth/token 會比對 client_id，
+      而 client_id 要跟建立 refresh token 時用的完全一致。
+      → 讓使用者/entrypoint 把「當初建立 token 用的網址」一起列進來最直接。
+    """
+    out = []
+    for raw in HA_BASE.split(","):
+        u = raw.strip().rstrip("/")
+        if u and u not in out:
+            out.append(u)
+    for c in ("http://homeassistant:8123", "http://127.0.0.1:8123"):
+        if c not in out:
+            out.append(c)
+    return out
+
+
+def _ha_client_id_candidates():
+    """候選的 client_id（依序嘗試）。
+
+    ★★ 為什麼 client_id 這麼挑剔（實測 .42，2026-12-15）：
+      HA 的 /auth/token 會比對 client_id 跟「這個 refresh token 當初是
+      用哪個 client_id 建立的」。對不上 → 400 invalid_request。
+      實測（refresh token 是用 http://192.168.31.100:8123/ 建立的）：
+        client_id=http://192.168.31.100:8123/  -> OK
+        client_id=http://homeassistant:8123/    -> 400
+        client_id=http://homeassistant.local:8123/ -> 400
+      ★ 而且「端點網址」與「client_id」是兩個獨立的东西：
+        用 http://192.168.31.100:8123/auth/token 當端點、
+        配任何 client_id 都會比對成功。
+      → 所以兩邊都要各自嘗試（_ha_token_attempts）。
+    """
+    out = []
+    if HA_CLIENT_ID:
+        out.append(HA_CLIENT_ID)
+    if HA_BASE:
+        out.append(HA_BASE.rstrip("/") + "/")
+    # ★ external_url 也算一種 client_id 候選
+    #   （HA 建立的 refresh token 通常就是用 external_url 當 client_id）
+    ext = _HA_TOKEN_CACHE.get("external_url")
+    if ext:
+        out.append(ext.rstrip("/") + "/")
+    # ★ 端點網址本身通常就是正確的 client_id
+    #   （refresh token 多半是用「當時能連到 HA 的那個網址」建立的）
+    for ep in _ha_endpoint_candidates():
+        c = ep.rstrip("/") + "/"
+        if c not in out:
+            out.append(c)
+    # ★★ 本機所有 IP 也都試一遍（通用解法，不需要使用者設定任何選項）：
+    #   HA 的 refresh token 與 client_id 綁定，只有「建立時用的那個網址」會通過
+    #   （實測 .42：只有 http://192.168.31.100:8123/ 過，
+    #     http://homeassistant:8123/ 與 http://172.30.32.1:8123/ 都回 400）。
+    #   而 add-on 是 host_network: true → 容器看得到 host 的所有網路介面
+    #   → 把本機 IP 全部列出來當 client_id 候選，總會有一個對。
+    for ip in _local_ips():
+        for port in (8123,):
+            c = f"http://{ip}:{port}/"
+            if c not in out:
+                out.append(c)
+    # 固定常見的兩個
+    for c in ("http://homeassistant:8123/", "http://127.0.0.1:8123/"):
+        if c not in out:
+            out.append(c)
+    seen = set()
+    uniq = []
+    for c in out:
+        if c and c not in seen:
+            seen.add(c)
+            uniq.append(c)
+    return uniq
+
+
+def _local_ips():
+    """列出本機所有 IP 位址（不含 loopback）。
+
+    ★ 用途：當作 HA OAuth client_id 的候選
+      （HA 的 refresh token 與建立時的 client_id 綁定，
+        見 _ha_client_id_candidates）。
+    """
+    import socket
+    ips = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None,
+                                       socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith("127.") and ip not in ips:
+                ips.append(ip)
+    except Exception:  # noqa: BLE001
+        pass
+    # 補上常見的網路介面（getaddrinfo 常常漏掉）
+    # ★ 用 `ip -4 addr show` 解析（實測 .42：/proc/net/fib_trie 的格式
+    #   在這個環境抓不到 host 的 192.168.31.100，但 ip addr 有）。
+    try:
+        out = subprocess.run(["ip", "-4", "addr", "show"],
+                             capture_output=True, timeout=10)
+        for line in (out.stdout or b"").decode("utf-8", "replace").splitlines():
+            line = line.strip()
+            if line.startswith("inet "):
+                ip = line.split()[1].split("/")[0]
+                if ip and not ip.startswith("127.") and ip not in ips:
+                    ips.append(ip)
+    except Exception:  # noqa: BLE001
+        pass
+    # ★ 再補 fib_trie（有些環境 ip 指令不存在）
+    try:
+        with open("/proc/net/fib_trie") as fh:
+            for line in fh:
+                line = line.strip()
+                if line.startswith("|--") and "/32 host LOCAL" in line:
+                    ip = line.split()[0]
+                    if ip and not ip.startswith("127.") and ip not in ips:
+                        ips.append(ip)
+    except Exception:  # noqa: BLE001
+        pass
+    return ips
+
+
+def _ha_external_url():
+    """讀出 HA 的 external_url（best-effort）。
+
+    ★ /api/config 需要認證（實測回 401），拿不到就回空字串，
+      反正 client_id 候選還有別的來源（見 _ha_client_id_candidates）。
+    """
+    import urllib.request
+    # ★ 用「目前已取得的 token」就好，不要在這裡再換一次 token
+    #   → 否則 _ha_access_token → _ha_client_id_candidates → _ha_external_url
+    #     → _ha_access_token → 無限遞迴（踩過了）。
+    tok = _HA_TOKEN_CACHE.get("token")
+    if not tok:
+        return ""
+    for base in _ha_endpoint_candidates():
+        try:
+            req = urllib.request.Request(
+                f"{base}/api/config",
+                headers={"Authorization": f"Bearer {tok}"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode())
+            url = data.get("external_url") or ""
+            if url:
+                return url
+        except Exception:  # noqa: BLE001
+            continue
+    return ""
+
+
+def _ha_token_attempts():
+    """產生 (端點, client_id) 的嘗試配對。
+
+    ★ 端點與 client_id 各自獨立嘗試（理由見 _ha_client_id_candidates）。
+    """
+    pairs = []
+    for ep in _ha_endpoint_candidates():
+        for cid in _ha_client_id_candidates():
+            pairs.append((ep, cid))
+    # 端點固定、client_id 換 → 反過來也加一輪（有些環境只有這組對）
+    for cid in _ha_client_id_candidates():
+        for ep in _ha_endpoint_candidates():
+            if (ep, cid) not in pairs:
+                pairs.append((ep, cid))
+    return pairs
 
 
 def _ha_access_token():
@@ -2051,29 +2414,58 @@ def _ha_access_token():
 
     ★ 用 urllib 而不是 curl：
       Alpine base image 沒有 curl（而且 subprocess 呼叫外部指令較慢）。
+    ★ 依序試多組 (端點, client_id)，成功的組合會被記住。
     """
     import urllib.request
     import urllib.parse
-    rt = None
-    for path in HA_TOKEN_CANDIDATES:
-        try:
-            with open(path) as fh:
-                rt = json.load(fh)["refresh_token"]
-            break
-        except (OSError, KeyError, ValueError):
-            continue
+    rt = _ha_refresh_token()
     if not rt:
         return None
+    # ★ 先試上次成功的組合（省掉重複的 400 往返）
+    if _HA_TOKEN_CACHE["key"]:
+        ep, cid = _HA_TOKEN_CACHE["key"]
+        tok = _ha_try_token(ep, cid, rt)
+        if tok:
+            _HA_TOKEN_CACHE["token"] = tok
+            return tok
+    for ep, cid in _ha_token_attempts():
+        tok = _ha_try_token(ep, cid, rt)
+        if tok:
+            _HA_TOKEN_CACHE["key"] = (ep, cid)
+            _HA_TOKEN_CACHE["token"] = tok
+            _HA_TOKEN_CACHE["endpoint"] = ep
+            # ★ 順便記下 external_url（當 client_id 候選，下次換 token 用得到）
+            if not _HA_TOKEN_CACHE.get("external_url"):
+                try:
+                    import urllib.request as _ur
+                    req = _ur.Request(f"{ep}/api/config",
+                                      headers={"Authorization": f"Bearer {tok}"})
+                    with _ur.urlopen(req, timeout=8) as resp:
+                        _d = json.loads(resp.read().decode())
+                    _u = _d.get("external_url") or ""
+                    if _u:
+                        _HA_TOKEN_CACHE["external_url"] = _u
+                except Exception:  # noqa: BLE001
+                    pass
+            return tok
+    return None
+
+
+def _ha_try_token(endpoint, client_id, refresh_token):
+    """試一組 (端點, client_id) 換 token。回傳 token 或 None。"""
+    import urllib.request
+    import urllib.parse
     try:
         body = urllib.parse.urlencode({
             "grant_type": "refresh_token",
-            "client_id": f"{HA_BASE.rstrip('/')}/",
-            "refresh_token": rt,
+            "client_id": client_id,
+            "refresh_token": refresh_token,
         }).encode()
         req = urllib.request.Request(
-            f"{HA_BASE.rstrip('/')}/auth/token", data=body, method="POST")
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read().decode()).get("access_token")
+            f"{endpoint}/auth/token", data=body, method="POST")
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            tok = json.loads(resp.read().decode()).get("access_token")
+        return tok or None
     except Exception:  # noqa: BLE001
         return None
 
@@ -2089,11 +2481,18 @@ def _ha_ws_call(command, **kwargs):
     回傳 WS 的 result（dict）。
     """
     import socket
-    host = HA_BASE.split("//")[-1].split(":")[0]
-    port = int(HA_BASE.rstrip("/").rsplit(":", 1)[-1]) if ":" in HA_BASE else 8123
+    import urllib.parse
+    import urllib.request
     token = _ha_access_token()
     if not token:
         raise RuntimeError("no HA access token")
+    # ★ 用「能成功換到 token 的那個端點」來連 WS
+    #   （_ha_access_token 會把成功的端點記在 _HA_TOKEN_CACHE["endpoint"]）
+    base = (_HA_TOKEN_CACHE["endpoint"] or HA_BASE).rstrip("/")
+    if not base:
+        base = "http://homeassistant:8123"
+    host = base.split("//")[-1].split(":")[0]
+    port = int(base.rsplit(":", 1)[-1]) if ":" in base else 8123
     key = base64.b64encode(os.urandom(16)).decode()
     sock = socket.create_connection((host, port), timeout=20)
     try:
@@ -2350,7 +2749,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send(200, json.dumps(chrome_tabs(force=True), ensure_ascii=False, indent=2),
                            "application/json")
             elif path == "/chrome/state":
-                self._send(200, json.dumps(chrome_state(), ensure_ascii=False),
+                # ★ force 參數（2026-12-15 修）：
+                #   原本這個端點完全忽略 force → 就算呼叫端明確要求最新資料，
+                #   也會拿到最舊 90 秒前的 TTL 快取。
+                #   → HA 的「重新整理 Chrome 狀態」按鈕按了沒反應，
+                #     使用者看到「Chrome 內容不及時」。
+                #   現在 force=1 會真正穿透快取，重新掃一次遠端。
+                _force = q.get("force", ["0"])[0].strip().lower() in (
+                    "1", "true", "on", "yes")
+                self._send(200, json.dumps(chrome_state(force=_force),
+                                           ensure_ascii=False),
                            "application/json")
             elif path == "/audio/play":
                 url = q.get("url", [""])[0]

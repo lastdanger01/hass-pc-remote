@@ -38,7 +38,10 @@ options:
   pc2_token: ""
   # ── Home Assistant（音訊播放需要）────────────────────
   # ★ 不填也能用，只是「Windows 當喇叭播音」不可用。
-  ha_base_url: "http://homeassistant:8123"
+  # ★ 留空 = 自動偵測（程式會先試內部 hostname，失敗則改用 HA 的 external_url）。
+  #   ★ 不要填 http://homeassistant:8123：
+  #     那個內部 hostname 會讓 /auth/token 回 400 Bad Request（client_id 不被接受）。
+  ha_base_url: ""
   ha_refresh_token: ""
 # ★ 需要用到 Home Assistant API（音訊播放時呼叫 HA 的 TTS 取得音檔網址）
 homeassistant_api: true

@@ -76,10 +76,18 @@ class PcRemoteCoordinator(DataUpdateCoordinator):
         from urllib.parse import urlencode
         return f"{self.base_url}{path}?{urlencode(p)}"
 
-    async def _async_fetch_state(self) -> dict:
-        """抓 Chrome 狀態。"""
+    async def _async_fetch_state(self, force: bool = False) -> dict:
+        """抓 Chrome 狀態。
+
+        ★ force=True 時穿透 daemon 端的 TTL 快取（2026-12-15 修）：
+          daemon 的 /chrome/state 原本完全忽略 force 參數，
+          → 「重新整理 Chrome 狀態」按鈕按下去只是重新抓同一份 90 秒前的快取，
+            使用者看到「按了沒反應、Chrome 內容不及時」。
+          現在 force 會一路傳到 daemon → 真的重新掃一次遠端。
+        """
         try:
-            async with self.session.get(self._url("/chrome/state"),
+            async with self.session.get(self._url("/chrome/state",
+                                                  force="1" if force else "0"),
                                         timeout=aiohttp_timeout()) as resp:
                 resp.raise_for_status()
                 return await resp.json()
@@ -110,7 +118,14 @@ class PcRemoteCoordinator(DataUpdateCoordinator):
 
     async def _async_update_data(self) -> dict:
         """定期更新：Chrome 狀態 + 截圖開關狀態 + camera 整合停用狀態。"""
-        state = await self._async_fetch_state()
+        # ★ 定期更新一律用快取（force=False）：
+        #   每次穿透快取都要在遠端 Windows 跑一次 UIA 掃描（約 12–14 秒、
+        #   會在桌面彈出隱藏視窗）→ 30 秒輪詢穿透一次太吵。
+        #   真正需要最新資料時由 refresh 服務明確 force。
+        force = bool(getattr(self, "_force_next", False))
+        # 用完就清掉 → 只影響這一次刷新
+        self._force_next = False
+        state = await self._async_fetch_state(force=force)
         shot = await self._async_fetch_shot_state()
         state["screenshot_enabled"] = shot
         state["camera_polling_enabled"] = self._camera_polling_enabled()
@@ -122,6 +137,16 @@ class PcRemoteCoordinator(DataUpdateCoordinator):
         if entry is None:
             return False
         return entry.disabled_by is None
+
+    async def async_force_refresh(self) -> None:
+        """強制刷新（穿透 daemon 端 TTL 快取）。
+
+        ★ 這是「Chrome 內容不及時」的正解：
+          使用者按「重新整理 Chrome 狀態」→ 這裡會讓下一次更新帶 force=1
+          → daemon 真的重新掃一次遠端 Windows 的 Chrome 分頁 → 回最新資料。
+        """
+        self._force_next = True
+        await self.async_request_refresh()
 
     async def async_set_screenshot(self, enabled: bool) -> bool:
         """切換截圖（只動 pc-remote 端）。
