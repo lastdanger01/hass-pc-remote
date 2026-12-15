@@ -222,9 +222,17 @@ class PcSpeakerMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
         if self._volume > 0:
             self._muted = False
         await self.coordinator.async_audio_set_volume(self._volume)
+        # ★ 立刻把新音量寫回 HA state ★
+        #   沒有這行的話：拉桿拖動 → 遠端音量真的變了，
+        #   但 HA 端實體的 volume_level 還是舊值，
+        #   等到下一次 coordinator 更新（30 秒）才會反映 →
+        #   拉桿會「彈回去」，使用者以為沒作用。
+        self.async_write_ha_state()
 
     async def async_mute(self, mute: bool) -> None:
         """靜音 / 取消靜音。"""
         self._muted = bool(mute)
         await self.coordinator.async_audio_set_volume(
             0.0 if self._muted else self._volume)
+        # ★ 同上：靜音狀態也要立刻寫回（否則靜音圖示不會馬上變）
+        self.async_write_ha_state()

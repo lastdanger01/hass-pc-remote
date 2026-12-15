@@ -30,11 +30,14 @@ _LOGGER = logging.getLogger(__name__)
 PLATFORMS = [Platform.BINARY_SENSOR, Platform.SENSOR, Platform.SWITCH,
              Platform.MEDIA_PLAYER]
 
-# ★ 分頁管理器卡片 ★
+# ★ 自訂卡片 ★
 #   卡片 JS 放在整合自己的目錄 → 整合用 http 的 static path 把它伺服出去
 #   → 使用者不需要手動把檔案丟到 /config/www。
-CARD_FILENAME = "chrome-tabs-card.js"
-CARD_URL_PATH = "/pc_remote_status/chrome-tabs-card.js"
+#   每個項目：(檔名, 對外路徑)
+CARDS = [
+    ("chrome-tabs-card.js", "/pc_remote_status/chrome-tabs-card.js"),
+    ("pc-volume-card.js", "/pc_remote_status/pc-volume-card.js"),
+]
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
@@ -44,26 +47,33 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 
 
 async def _async_setup_card(hass: HomeAssistant) -> None:
-    """把分頁管理器卡片伺服出去，並自動註冊成 Lovelace 資源。
+    """把自訂卡片伺服出去，並自動註冊成 Lovelace 資源。
 
     ★ 為什麼要在整合裡做：
       讓別人安裝後「不需要再手動做任何設定」就能用卡片。
       如果要求使用者自己去 /config/www 放檔案 + 手動加 Lovelace 資源，
       安裝門檻會高很多，也很容易卡住。
     """
+    for filename, url_path in CARDS:
+        await _async_setup_one_card(hass, filename, url_path)
+
+
+async def _async_setup_one_card(hass: HomeAssistant, filename: str,
+                                url_path: str) -> None:
+    """伺服並註冊單一張自訂卡片。"""
     # 1) 伺服卡片檔案
-    card_path = os.path.join(os.path.dirname(__file__), CARD_FILENAME)
+    card_path = os.path.join(os.path.dirname(__file__), filename)
     if not os.path.exists(card_path):
-        _LOGGER.warning("找不到卡片檔 %s → 分頁管理器卡片不可用", card_path)
+        _LOGGER.warning("找不到卡片檔 %s → 該卡片不可用", card_path)
         return
     try:
         from homeassistant.components.http import StaticPathConfig
 
         await hass.http.async_register_static_paths(
-            [StaticPathConfig(CARD_URL_PATH, card_path, False)]
+            [StaticPathConfig(url_path, card_path, False)]
         )
     except Exception as err:  # noqa: BLE001
-        _LOGGER.warning("無法註冊卡片靜態路徑: %s", err)
+        _LOGGER.warning("無法註冊卡片靜態路徑 %s: %s", url_path, err)
         return
 
     # 2) 註冊成 Lovelace 資源（storage mode 的前端才吃 resources）
@@ -77,15 +87,15 @@ async def _async_setup_card(hass: HomeAssistant) -> None:
             # YAML mode 的 Lovelace → 沒有 resources collection，跳過即可
             _LOGGER.debug("Lovelace 非 storage mode → 不註冊卡片資源")
             return
-        url = f"{CARD_URL_PATH}?v=1"
+        url = f"{url_path}?v=1"
         for item in collection.items:
-            if (item.get("url") or "").split("?")[0] == CARD_URL_PATH:
-                _LOGGER.debug("卡片資源已註冊")
+            if (item.get("url") or "").split("?")[0] == url_path:
+                _LOGGER.debug("卡片資源已註冊: %s", url_path)
                 return
         await collection.async_create_item({"res_type": "module", "url": url})
         _LOGGER.info("已註冊 Lovelace 卡片資源: %s", url)
     except Exception as err:  # noqa: BLE001
-        _LOGGER.warning("無法註冊 Lovelace 卡片資源: %s", err)
+        _LOGGER.warning("無法註冊 Lovelace 卡片資源 %s: %s", url_path, err)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -107,6 +117,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # 用 hass.data 共享，不用 entry.runtime_data（後者需要較新的 HA）
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    return True
+
+
+async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """重載這個 config entry（HA 設定頁的「重新載入」按鈕）。
+
+    ★ 為什麼要自己實作：
+      沒有這個的話，HA 對這個整合的「重新載入」會回 404
+      → 改了程式碼只能重啟 HA Core。
+      實作之後，使用者在 UI 點一下就能套用新程式碼，不用重啟整個 HA。
+    """
+    await hass.config_entries.async_reload(entry.entry_id)
     return True
 
 
