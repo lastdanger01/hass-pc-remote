@@ -58,25 +58,53 @@ async def _async_setup_card(hass: HomeAssistant) -> None:
         await _async_setup_one_card(hass, filename, url_path)
 
 
+def _copy_card_to_www(src: str, dst: str) -> str:
+    """把卡片檔複製到 /config/www，回傳內容雜湊（當版本號用）。
+
+    ★ 為什麼走 /config/www 而不是自己註冊靜態路徑：
+      HA 的 aiohttp router 在啟動後就被 freeze，
+      在執行期呼叫 hass.http.async_register_static_paths 會被丟掉
+      → 卡片路徑 404、卡片靜默不渲染。
+      /local/ 是 HA 內建的靜態服務（伺服 /config/www），
+      完全不需要動 router → 任何時候都拿得到。
+    """
+    import hashlib
+    import shutil
+
+    with open(src, "rb") as fh:
+        data = fh.read()
+    digest = hashlib.md5(data).hexdigest()[:8]
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    # 內容沒變就不重寫（避免每次 reload 都動到檔案 → 前端快取失效）
+    try:
+        with open(dst, "rb") as fh:
+            if fh.read() == data:
+                return digest
+    except OSError:
+        pass
+    shutil.copyfile(src, dst)
+    return digest
+
+
 async def _async_setup_one_card(hass: HomeAssistant, filename: str,
                                 url_path: str) -> None:
-    """伺服並註冊單一張自訂卡片。"""
-    # 1) 伺服卡片檔案
+    """把卡片複製到 /config/www，並註冊成 Lovelace 資源。"""
     card_path = os.path.join(os.path.dirname(__file__), filename)
     if not os.path.exists(card_path):
         _LOGGER.warning("找不到卡片檔 %s → 該卡片不可用", card_path)
         return
-    try:
-        from homeassistant.components.http import StaticPathConfig
 
-        await hass.http.async_register_static_paths(
-            [StaticPathConfig(url_path, card_path, False)]
-        )
+    # 1) 複製到 /config/www → 前端用 /local/<filename> 載入
+    www_path = hass.config.path("www", filename)
+    try:
+        digest = await hass.async_add_executor_job(
+            _copy_card_to_www, card_path, www_path)
     except Exception as err:  # noqa: BLE001
-        _LOGGER.warning("無法註冊卡片靜態路徑 %s: %s", url_path, err)
+        _LOGGER.warning("無法複製卡片到 www: %s", err)
         return
 
     # 2) 註冊成 Lovelace 資源（storage mode 的前端才吃 resources）
+    local_url = f"/local/{filename}"
     try:
         from homeassistant.components.lovelace import DOMAIN as LL_DOMAIN
         from homeassistant.components.lovelace.const import LOVELACE_DATA
@@ -87,15 +115,31 @@ async def _async_setup_one_card(hass: HomeAssistant, filename: str,
             # YAML mode 的 Lovelace → 沒有 resources collection，跳過即可
             _LOGGER.debug("Lovelace 非 storage mode → 不註冊卡片資源")
             return
-        url = f"{url_path}?v=1"
-        for item in collection.items:
-            if (item.get("url") or "").split("?")[0] == url_path:
-                _LOGGER.debug("卡片資源已註冊: %s", url_path)
-                return
+        url = f"{local_url}?v={digest}"
+        # 先清掉同一個檔案的舊資源（避免每次 reload 多一筆重複項目）
+        for item in list(collection.items):
+            if (item.get("url") or "").split("?")[0] == local_url:
+                if item.get("url") == url:
+                    return
+                try:
+                    await collection.async_delete_item(item["id"])
+                except Exception:  # noqa: BLE001
+                    pass
         await collection.async_create_item({"res_type": "module", "url": url})
         _LOGGER.info("已註冊 Lovelace 卡片資源: %s", url)
     except Exception as err:  # noqa: BLE001
-        _LOGGER.warning("無法註冊 Lovelace 卡片資源 %s: %s", url_path, err)
+        _LOGGER.warning("無法註冊 Lovelace 卡片資源 %s: %s", local_url, err)
+
+    # 3) 另外也註冊 /pc_remote_status/... 路徑（安裝當下 router 還沒 freeze 時有效）
+    try:
+        from homeassistant.components.http import StaticPathConfig
+
+        await hass.http.async_register_static_paths(
+            [StaticPathConfig(url_path, card_path, False)]
+        )
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.debug("整合靜態路徑 %s 未註冊（router 可能已 freeze）: %s",
+                      url_path, err)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
