@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
 from typing import Any
 
 from homeassistant.components.media_player import (
@@ -31,6 +32,7 @@ from homeassistant.components.media_player import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, LEGACY_ENTITY_IDS
@@ -41,12 +43,29 @@ _LOGGER = logging.getLogger(__name__)
 # ★ 音量預設：0.35（Windows 喇叭在辦公室/家裡都不會太吵）
 DEFAULT_VOLUME = 0.35
 
+# ★ 播放進度的更新間隔（秒）
+#   ★ 為什麼要自己定時輪詢：
+#     coordinator 的 SCAN_INTERVAL 是 30 秒（那是抓 Chrome 分頁用的），
+#     拿來更新播放進度太慢 → 進度條看起來卡住不動。
+#     → media_player 自己每 2 秒問一次 daemon 的 /audio/status。
+#   ★ 成本很低：/audio/status 只讀遠端一個小狀態檔（smb get / scp）。
+PROGRESS_INTERVAL = 2
+
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry,
                             async_add_entities: AddEntitiesCallback) -> None:
     """設定 media_player 平台。"""
     coordinator: PcRemoteCoordinator = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities([PcSpeakerMediaPlayer(coordinator)])
+    player = PcSpeakerMediaPlayer(coordinator)
+    async_add_entities([player])
+
+    # ★ 定時更新播放進度（讓進度條會動）
+    #   不靠 coordinator（那是 30 秒一次，給 Chrome 分頁用的）。
+    async def _tick(_now) -> None:
+        await player.async_refresh_progress()
+
+    entry.async_on_unload(
+        async_track_time_interval(hass, _tick, timedelta(seconds=PROGRESS_INTERVAL)))
 
 
 class PcSpeakerMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
@@ -62,6 +81,10 @@ class PcSpeakerMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
         | MediaPlayerEntityFeature.STOP
         | MediaPlayerEntityFeature.VOLUME_SET
         | MediaPlayerEntityFeature.VOLUME_MUTE
+        # ★ TURN_OFF：沒有這個旗標 → HA 不允許 media_player.turn_off
+        #   → 內建 media-player 卡片的「停止」鍵會報
+        #   ServiceNotSupported: does not support action media_player.turn_off
+        | MediaPlayerEntityFeature.TURN_OFF
     )
 
     def __init__(self, coordinator: PcRemoteCoordinator) -> None:
@@ -156,6 +179,17 @@ class PcSpeakerMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
             self._duration = None
         self.async_write_ha_state()
 
+    async def async_refresh_progress(self) -> None:
+        """更新播放進度（由定時器呼叫）。
+
+        ★ 只在「正在播放／暫停」時才真的去問遠端，
+          閒置時不打擾遠端電腦。
+        """
+        if self._state not in (MediaPlayerState.PLAYING,
+                               MediaPlayerState.PAUSED):
+            return
+        await self._async_refresh_progress()
+
     async def _async_refresh_progress(self) -> None:
         """從遠端播放器狀態檔更新 position / duration / paused。
 
@@ -176,6 +210,16 @@ class PcSpeakerMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
         self._paused = bool(data.get("paused"))
         if self._paused:
             self._state = MediaPlayerState.PAUSED
+        elif not data.get("playing"):
+            # ★ 遠端說沒在播了（播完／被停掉）→ 回到 idle
+            #   否則卡片會一直顯示 playing + 卡住的進度條。
+            self._state = MediaPlayerState.IDLE
+            self._media_title = None
+            self._position = None
+            self._duration = None
+            self.async_write_ha_state()
+            return
+        self.async_write_ha_state()
 
     async def _async_resolve_url(self, media_id: str) -> str | None:
         """把 media-source:// ID 換成遠端可 GET 的 HTTP URL。
@@ -245,6 +289,26 @@ class PcSpeakerMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
             return signed
         return base.rstrip("/") + signed
 
+    async def async_media_stop(self) -> None:
+        """停止遠端播放（media_player.media_stop 服務會呼叫它）。
+
+        ★ 方法名必須是 async_media_stop，不是 async_stop！
+          寫錯 → HA 退回基底類別的 media_stop() → NotImplementedError → 500。
+        """
+        await self.async_stop()
+
+    async def async_media_play_pause(self) -> None:
+        """暫停／繼續切換（media_player.media_play_pause 服務會呼叫它）。
+
+        ★ HA 基底類別有預設實作（看 state 決定 play 或 pause），
+          但它只會切換 HA 端狀態 → 遠端不會真的暫停。
+          → 自己實作，真的送到遠端。
+        """
+        if self._state == MediaPlayerState.PLAYING:
+            await self.async_media_pause()
+        else:
+            await self.async_media_play()
+
     async def async_media_pause(self) -> None:
         """暫停遠端播放。
 
@@ -265,6 +329,15 @@ class PcSpeakerMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
             self._state = MediaPlayerState.PLAYING
             self._paused = False
         self.async_write_ha_state()
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """關閉媒體播放器（media_player.turn_off 服務會呼叫它）。
+
+        ★ 和 async_stop 同一件事 → 直接委派。
+          沒有這個方法 → HA 的 turn_off 會回
+          "does not support action media_player.turn_off"。
+        """
+        await self.async_stop()
 
     async def async_stop(self) -> None:
         """停止播放。"""
@@ -294,8 +367,13 @@ class PcSpeakerMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
         #   拉桿會「彈回去」，使用者以為沒作用。
         self.async_write_ha_state()
 
-    async def async_mute(self, mute: bool) -> None:
-        """靜音 / 取消靜音。"""
+    async def async_mute_volume(self, mute: bool) -> None:
+        """靜音 / 取消靜音。
+
+        ★ 方法名必須是 async_mute_volume，不是 async_mute！
+          HA 的 media_player.volume_mute 服務找 async_mute_volume；
+          找不到就退回基底類別 → raise NotImplementedError → 服務呼叫回 500。
+        """
         self._muted = bool(mute)
         await self.coordinator.async_audio_set_volume(
             0.0 if self._muted else self._volume)
