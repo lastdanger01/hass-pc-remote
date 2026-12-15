@@ -34,6 +34,7 @@ import hashlib
 import http.server
 import json
 import os
+import socket
 import socketserver
 import subprocess
 import sys
@@ -2230,6 +2231,51 @@ def audio_play(url, volume=None, wait=25, title=None):
     return False, info.strip() or "no response", {"info": info}
 
 
+# ★ Wake-on-LAN：目標機的 MAC
+#   ★ 為什麼要有這個：
+#     被控的 Windows 常常自己睡著（.238 / .79 都發生過好幾次）。
+#     醒來之後才能被遠端控制、播放音訊、抓 Chrome 內容。
+#   ★ 目標機的 MAC 從設定檔來（不要寫死在程式裡）。
+TARGET_MAC = os.environ.get("PC_TARGET_MAC", "").strip().lower()
+
+
+def wake_on_lan(mac=None, repeat=5, gap=1.0):
+    """送 Wake-on-LAN magic packet 喚醒遠端電腦。
+
+    ★ 封包格式：6 個 0xFF + 16 次目標 MAC = 102 bytes，
+      送 UDP port 9 與 7 到廣播位址。
+    ★ 不依賴 wakeonlan/etherwake 指令（HA OS 上沒有）→ 用 raw socket 自己組。
+    ★ 回傳 (ok, message, info)。
+    """
+    mac = (mac or TARGET_MAC or "").strip().lower()
+    if not mac:
+        return False, "no MAC configured (PC_TARGET_MAC)", {}
+    raw = bytes.fromhex(mac.replace(":", "").replace("-", ""))
+    if len(raw) != 6:
+        return False, "bad MAC: %s" % mac, {}
+    pkt = b"\xff" * 6 + raw * 16
+    sent = 0
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        # ★ 同時送全域廣播與 subnet 廣播（有些網路只收其中一個）
+        targets = [("255.255.255.255", 9), ("255.255.255.255", 7),
+                   ("255.255.255.255", 9), ("255.255.255.255", 7)]
+        for i in range(max(1, int(repeat))):
+            for addr in targets:
+                try:
+                    sock.sendto(pkt, addr)
+                    sent += 1
+                except OSError:
+                    pass
+            time.sleep(float(gap))
+        sock.close()
+    except Exception as e:  # noqa: BLE001
+        return False, "ERROR: %s" % e, {"sent": sent}
+    return True, "magic packet sent", {"sent": sent, "mac": mac,
+                                       "bytes": len(pkt)}
+
+
 def audio_pause(paused=True):
     """暫停／繼續遠端播放。
 
@@ -3027,6 +3073,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send(200 if ok else 500,
                            json.dumps({"ok": ok, "message": msg,
                                        "paused": want_pause},
+                                      ensure_ascii=False),
+                           "application/json")
+            elif path == "/wake":
+                # ★ Wake-on-LAN：喚醒睡著的遠端電腦
+                #   mac 參數可覆寫設定檔的 PC_TARGET_MAC。
+                mac = q.get("mac", [""])[0].strip() or None
+                try:
+                    repeat = int(q.get("repeat", ["5"])[0])
+                except ValueError:
+                    repeat = 5
+                ok, msg, info = wake_on_lan(mac=mac, repeat=repeat)
+                self._send(200 if ok else 500,
+                           json.dumps({"ok": ok, "message": msg, **info},
                                       ensure_ascii=False),
                            "application/json")
             elif path == "/audio/volume":
