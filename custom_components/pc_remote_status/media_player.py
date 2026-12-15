@@ -37,6 +37,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, LEGACY_ENTITY_IDS
 from .coordinator import PcRemoteCoordinator
+from . import quiet_hours
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -159,6 +160,12 @@ class PcSpeakerMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
 
         ★ HA 2025.12 的簽名是 (media_type, media_id, **kwargs)
           （media_type 在前），寫錯會回 500。
+
+        ★ 這裡「刻意不擋」安靜時段：
+          「播放所選歌曲」是使用者自己按按鈕選曲 → 屬於當場明確要求。
+          真正需要在半夜擋掉的是「自動化觸發的廣播」→ 那個在
+          services.py 的 _async_broadcast 擋。
+          （停止播放任何時候都允許。）
         """
         url = await self._async_resolve_url(media_id)
         if not url:
@@ -219,6 +226,16 @@ class PcSpeakerMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
             self._duration = None
             self.async_write_ha_state()
             return
+        else:
+            # ★★ 遠端在播且不是暫停 → state 必須設回 PLAYING ★★
+            #   ★ 這行以前是漏的：
+            #     使用者在 HA 按「繼續」→ async_media_play 把 state 設成 PLAYING，
+            #     但如果那個按鈕走的是 media_play_pause（HA 端只切 state），
+            #     或狀態是從 PAUSED 過來的，
+            #     → state 會一直卡在 PAUSED，
+            #       卡片顯示「已暫停」但遠端其實在唱歌（完全相反的效果）。
+            #   → 這裡以遠端的實際狀態為準。
+            self._state = MediaPlayerState.PLAYING
         self.async_write_ha_state()
 
     async def _async_resolve_url(self, media_id: str) -> str | None:
@@ -267,7 +284,7 @@ class PcSpeakerMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
         # ★ base 怎麼選（順序很重要）：
         #   1. hass.config.internal_url：使用者有設就用它。
         #   2. 從 coordinator.base_url 推導 HA 自己的內網位址。
-        #      coordinator.base_url 是 pc-remote 的位址（例如 http://192.168.31.100:8900）
+        #      coordinator.base_url 是 pc-remote 的位址（例如 http://<主機>:8900）
         #      → 同一台 HA 主機 → 把 port 換成 8123 就是 HA 的 API 位址。
         #   3. 都不行 → 無法簽章（會記錄警告）。
         #   ★ 為什麼不要用 external_url：

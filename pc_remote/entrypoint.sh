@@ -14,6 +14,10 @@
 #   （容器內的 /data 是該 add-on 自己的資料卷，不是全域的）
 #
 # ★ 環境無綁定：所有目標機資訊都來自選項，沒有任何寫死的 IP / 帳密 / token。
+#
+# ★ MAC（pc1_mac / pc2_mac）：Wake-on-LAN 用。
+#   被控的 Windows 自己睡著時，/wake 端點靠它送 magic packet。
+#   留空 → /wake 會回 "no MAC configured"，其他功能不受影響。
 # =============================================================================
 set -e
 
@@ -54,9 +58,10 @@ fi
 PIDS=""
 
 start_daemon() {
-    # start_daemon <name> <port> <token> <ip> <user> <pass> <session_user> <transport>
+    # start_daemon <name> <port> <token> <ip> <user> <pass> <session_user> <transport> [mac]
     name="$1"; port="$2"; token="$3"
     ip="$4"; user="$5"; pass="$6"; session_user="$7"; transport="$8"
+    mac="${9:-}"
 
     if [ -z "$ip" ] || [ -z "$user" ]; then
         echo "[pc-remote] 略過 $name（未設定 IP 或使用者）"
@@ -74,6 +79,7 @@ start_daemon() {
     PC_REMOTE_PORT="$port" \
     PC_REMOTE_TOKEN="$token" \
     PC_TARGET_IP="$ip" \
+    PC_TARGET_MAC="$mac" \
     PC_USER="$user" \
     PC_PASS="$pass" \
     PC_SESSION_USER="$session_user" \
@@ -88,11 +94,13 @@ start_daemon() {
 
 start_daemon pc1 8900 "$(read_opt pc1_token '')" \
     "$(read_opt pc1_ip '')" "$(read_opt pc1_user '')" "$(read_opt pc1_password '')" \
-    "$(read_opt pc1_session_user '')" "$(read_opt pc1_transport smb)" && PIDS="$PIDS $!"
+    "$(read_opt pc1_session_user '')" "$(read_opt pc1_transport smb)" \
+    "$(read_opt pc1_mac '')" && PIDS="$PIDS $!"
 
 start_daemon pc2 8901 "$(read_opt pc2_token '')" \
     "$(read_opt pc2_ip '')" "$(read_opt pc2_user '')" "$(read_opt pc2_password '')" \
-    "$(read_opt pc2_session_user '')" "$(read_opt pc2_transport ssh)" && PIDS="$PIDS $!"
+    "$(read_opt pc2_session_user '')" "$(read_opt pc2_transport ssh)" \
+    "$(read_opt pc2_mac '')" && PIDS="$PIDS $!"
 
 if [ -z "$(echo $PIDS | tr -d ' ')" ]; then
     echo "[pc-remote] 尚未設定任何 PC（pc1_ip / pc2_ip 留空）→ 不啟動任何 daemon"

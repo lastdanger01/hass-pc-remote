@@ -38,6 +38,7 @@ import socket
 import socketserver
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -72,6 +73,28 @@ PY = os.environ.get("PC_PYTHON", sys.executable)
 #   搬到 .42 的 add-on 容器後 → /usr/local/bin/atexec.py
 #   → 用環境變數覆寫，不要寫死。
 ATEXEC = os.environ.get("PC_ATEXEC", "/usr/local/bin/atexec.py")
+
+# ★★★★★ 每個 daemon 實例用「獨立的本機暫存目錄」★★★★★
+#   為什麼：
+#     同一個 add-on 容器裡會同時跑兩個 daemon（pc1 → 8900 / pc2 → 8901）。
+#     兩者若共用 /tmp/oc_state.txt、/tmp/oc_remote_write.txt 這類固定檔名
+#     → 彼此覆蓋 → 狀態、暫停旗標、音量會「串台」。
+#     ★ 實測症狀（2026-12-16）：
+#       .79 的 /audio/status 回報 .238 正在播的曲目長度（220 秒），
+#       暫停旗標寫不進遠端（另一個 daemon 正在改同一個本機暫存檔），
+#       音量調整會互相蓋掉。
+#     → 用 port 當實例識別碼，每個 daemon 有自己的目錄。
+PC_PORT = os.environ.get("PC_REMOTE_PORT", "8900")
+TMP_DIR = os.path.join(tempfile.gettempdir(), "oc_%s" % PC_PORT)
+try:
+    os.makedirs(TMP_DIR, exist_ok=True)
+except OSError:  # noqa: BLE001
+    TMP_DIR = tempfile.gettempdir()
+
+
+def _tmp(name):
+    """回傳「這個 daemon 實例專屬」的本機暫存檔路徑。"""
+    return os.path.join(TMP_DIR, name)
 
 
 def _scp_path(remote_path):
@@ -161,7 +184,7 @@ def ssh_get_b64(remote_path):
     遠端 PowerShell 寫的是 base64 文字；走 SSH 取原始 bytes 再解 base64，
     避免 shell/編碼把內容弄壞。
     """
-    tmp = "/tmp/oc_ssh_b64.bin"
+    tmp = _tmp("oc_ssh_b64.bin")
     if not ssh_get(remote_path, tmp):
         return None
     try:
@@ -530,12 +553,12 @@ def run_in_session1_file(ps_script, wait=10, wait_for_file=None,
         uniq = "stable"
         task = task_prefix + stable_name
         remote_ps = os.path.join(REMOTE_TEMP, "%s.ps1" % stable_name)
-        local_ps = "/tmp/%s.ps1" % stable_name
+        local_ps = _tmp("%s.ps1" % stable_name)
     else:
         uniq = uniq or uuid.uuid4().hex[:12]
         task = task_prefix + uniq
         remote_ps = os.path.join(REMOTE_TEMP, "%s%s.ps1" % (name_prefix, uniq))
-        local_ps = "/tmp/%s%s.ps1" % (name_prefix, uniq)
+        local_ps = _tmp("%s%s.ps1" % (name_prefix, uniq))
     # utf-8-sig：Windows PowerShell 5.1 沒有 BOM 會把 .ps1 當 ANSI 解讀
     with open(local_ps, "w", encoding="utf-8-sig") as fh:
         fh.write(ps_script)
@@ -588,7 +611,7 @@ def write_remote_text(remote_path, text):
     ★ 這個差異直接決定「停止」按鈕的體感：
       audio_stop 裡寫 stop flag 是第一個動作，慢 2 秒使用者就在等。
     """
-    local = "/tmp/oc_remote_write.txt"
+    local = _tmp("oc_remote_write.txt")
     try:
         with open(local, "w", encoding="ascii", errors="replace") as fh:
             fh.write(text)
@@ -853,7 +876,7 @@ def _placeholder_png():
       2. PIL + 內建點陣字型 → 畫英文說明（容器常見情況）
       3. 純 python（無 PIL）→ 中灰底 + 方塊圖案
     """
-    path = "/tmp/pc_shot_placeholder.png"
+    path = _tmp("pc_shot_placeholder.png")
     if not os.path.exists(path):
         try:
             from PIL import Image, ImageDraw, ImageFont
@@ -1057,7 +1080,7 @@ def chrome_recent_history(limit=5):
         return _HIST_CACHE["data"]
     # 1) 找目前使用的 profile
     profile = "Default"
-    ls_local = "/tmp/oc_local_state.json"
+    ls_local = _tmp("oc_local_state.json")
     if _smb_get(f"{CHROME_UD}/Local State", ls_local, timeout=60):
         try:
             with open(ls_local, encoding="utf-8") as fh:
@@ -1070,7 +1093,7 @@ def chrome_recent_history(limit=5):
                 os.unlink(ls_local)
 
     # 2) 抓 History DB
-    db_local = "/tmp/oc_chrome_history.db"
+    db_local = _tmp("oc_chrome_history.db")
     if not _smb_get(f"{CHROME_UD}/{profile}/History", db_local, timeout=180):
         _HIST_CACHE["ts"] = now
         _HIST_CACHE["data"] = []
@@ -1078,7 +1101,7 @@ def chrome_recent_history(limit=5):
 
     out = []
     try:
-        work = "/tmp/oc_chrome_history_copy.db"
+        work = _tmp("oc_chrome_history_copy.db")
         shutil.copy(db_local, work)
         con = sqlite3.connect(work)
         base = datetime.datetime(1601, 1, 1)
@@ -1155,7 +1178,7 @@ def history_urls_by_title(limit=400):
     if _HIST_TITLE_CACHE["titles"] and now - _HIST_TITLE_CACHE["ts"] < 60:
         return _HIST_TITLE_CACHE["titles"]
 
-    ls_local = "/tmp/oc_local_state.json"
+    ls_local = _tmp("oc_local_state.json")
     profile = "Default"
     if _smb_get(f"{CHROME_UD}/Local State", ls_local, timeout=60):
         try:
@@ -1168,11 +1191,11 @@ def history_urls_by_title(limit=400):
             if os.path.exists(ls_local):
                 os.unlink(ls_local)
 
-    db_local = "/tmp/oc_chrome_history_map.db"
+    db_local = _tmp("oc_chrome_history_map.db")
     mapping = {}
     host_map = {}
     if _smb_get(f"{CHROME_UD}/{profile}/History", db_local, timeout=180):
-        work = "/tmp/oc_chrome_history_map_copy.db"
+        work = _tmp("oc_chrome_history_map_copy.db")
         try:
             shutil.copy(db_local, work)
             con = sqlite3.connect(work)
@@ -1303,7 +1326,7 @@ def fetch_remote_text(remote_path):
     if len(rp) > 1 and rp[1] == ":":
         rp = rp[2:]
     rp = rp.lstrip("/")
-    local = "/tmp/oc_remote_b64.txt"
+    local = _tmp("oc_remote_b64.txt")
     if os.path.exists(local):
         os.unlink(local)
     cmd = ["smbclient", f"//{WIN_IP}/C$", "-U", f"{WIN_USER}%{WIN_PASS}",
@@ -2192,7 +2215,7 @@ def audio_play(url, volume=None, wait=25, title=None):
     _remote_audio_reset(volume=volume)
     uniq = uuid.uuid4().hex[:12]
     outfile = os.path.join(REMOTE_TEMP, "oc_play_%s.txt" % uniq)
-    local_out = "/tmp/oc_play_%s.ps1" % uniq
+    local_out = _tmp("oc_play_%s.ps1" % uniq)
     remote_ps = os.path.join(REMOTE_TEMP, "oc_play_%s.ps1" % uniq)
     ps = (PLAY_PS.replace("__URL__", url.replace("'", "''"))
           .replace("__VOLUME__", "" if volume is None else str(float(volume)))
@@ -2339,7 +2362,7 @@ def _read_remote_state_file():
     """
     try:
         if TRANSPORT == "ssh":
-            tmp = "/tmp/oc_state.txt"
+            tmp = _tmp("oc_state.txt")
             if not ssh_get(STATE_FILE.replace("\\", "/"), tmp):
                 return None
             with open(tmp, "rb") as fh:
@@ -2353,7 +2376,7 @@ def _read_remote_state_file():
         if len(rp) > 1 and rp[1] == ":":
             rp = rp[2:]
         rp = rp.lstrip("/")
-        local = "/tmp/oc_state.txt"
+        local = _tmp("oc_state.txt")
         if os.path.exists(local):
             os.unlink(local)
         subprocess.run(
@@ -2478,12 +2501,12 @@ def _ha_client_id_candidates():
     ★★ 為什麼 client_id 這麼挑剔（實測 .42，2026-12-15）：
       HA 的 /auth/token 會比對 client_id 跟「這個 refresh token 當初是
       用哪個 client_id 建立的」。對不上 → 400 invalid_request。
-      實測（refresh token 是用 http://192.168.31.100:8123/ 建立的）：
-        client_id=http://192.168.31.100:8123/  -> OK
+      實測（refresh token 是用 HA 的實際位址建立的）：
+        client_id=<HA 的實際位址>/  -> OK
         client_id=http://homeassistant:8123/    -> 400
         client_id=http://homeassistant.local:8123/ -> 400
       ★ 而且「端點網址」與「client_id」是兩個獨立的东西：
-        用 http://192.168.31.100:8123/auth/token 當端點、
+        用 http://<HA 位址>/auth/token 當端點、
         配任何 client_id 都會比對成功。
       → 所以兩邊都要各自嘗試（_ha_token_attempts）。
     """
@@ -2505,7 +2528,7 @@ def _ha_client_id_candidates():
             out.append(c)
     # ★★ 本機所有 IP 也都試一遍（通用解法，不需要使用者設定任何選項）：
     #   HA 的 refresh token 與 client_id 綁定，只有「建立時用的那個網址」會通過
-    #   （實測 .42：只有 http://192.168.31.100:8123/ 過，
+    #   （實測：只有 <HA 位址>/ 過，
     #     http://homeassistant:8123/ 與 http://172.30.32.1:8123/ 都回 400）。
     #   而 add-on 是 host_network: true → 容器看得到 host 的所有網路介面
     #   → 把本機 IP 全部列出來當 client_id 候選，總會有一個對。
@@ -2546,7 +2569,7 @@ def _local_ips():
         pass
     # 補上常見的網路介面（getaddrinfo 常常漏掉）
     # ★ 用 `ip -4 addr show` 解析（實測 .42：/proc/net/fib_trie 的格式
-    #   在這個環境抓不到 host 的 192.168.31.100，但 ip addr 有）。
+    #   在這個環境抓不到 host 的 HA 內網 IP，但 ip addr 有）。
     try:
         out = subprocess.run(["ip", "-4", "addr", "show"],
                              capture_output=True, timeout=10)
@@ -2777,7 +2800,7 @@ def _ha_ws_call(command, **kwargs):
 
 
 def _lan_ha_base():
-    """回傳遠端 Windows 連得到的 HA 位址（例：http://192.168.31.100:8123）。
+    """回傳遠端 Windows 連得到的 HA 位址（例：http://<HA 位址>:8123）。
 
     ★ 為什麼不能直接用 http://homeassistant:8123：
       那是「容器之間」用的名稱，遠端 Windows 解析不到。

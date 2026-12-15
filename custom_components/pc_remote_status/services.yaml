@@ -88,3 +88,18 @@ open_chrome_search:
       required: false
       type: string
       default: google
+
+wake:
+  name: 喚醒電腦
+  description: >-
+    用 Wake-on-LAN 送 magic packet 喚醒睡著的遠端電腦。
+    被控的 Windows 睡著時所有功能（播放音訊、抓 Chrome、截圖）都不能用，
+    先喚醒再操作。
+  fields:
+    instance:
+      name: 實例
+      description: >-
+        要喚醒哪一台。留空 = 第一台。
+        傳入第二台的代碼（例如 238）則喚醒第二台。
+      required: false
+      type: string

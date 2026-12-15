@@ -29,6 +29,9 @@ options:
   pc1_session_user: ""
   pc1_transport: smb
   pc1_token: ""
+  # ★ Wake-on-LAN：目標機的 MAC（例 14:dd:a9:4f:bb:b0）。
+  #   被控電腦睡著時用 /wake 端點喚醒它。留空 = 不啟用 WoL。
+  pc1_mac: ""
   # ── 第二台 PC（選用，留空 = 不啟用）───────────────────
   pc2_ip: ""
   pc2_user: ""
@@ -36,6 +39,8 @@ options:
   pc2_session_user: ""
   pc2_transport: ssh
   pc2_token: ""
+  # ★ Wake-on-LAN：目標機的 MAC。留空 = 不啟用 WoL。
+  pc2_mac: ""
   # ── Home Assistant（音訊播放需要）────────────────────
   # ★ 不填也能用，只是「Windows 當喇叭播音」不可用。
   # ★ 留空 = 自動偵測（程式會先試內部 hostname，失敗則改用 HA 的 external_url）。
@@ -52,11 +57,13 @@ schema:
   pc1_session_user: str
   pc1_transport: list(smb|ssh)
   pc1_token: password
+  pc1_mac: str
   pc2_ip: str
   pc2_user: str
   pc2_password: password
   pc2_session_user: str
   pc2_transport: list(smb|ssh)
   pc2_token: password
+  pc2_mac: str
   ha_base_url: str
   ha_refresh_token: password

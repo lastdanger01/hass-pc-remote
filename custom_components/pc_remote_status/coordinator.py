@@ -266,6 +266,27 @@ class PcRemoteCoordinator(DataUpdateCoordinator):
             _LOGGER.error("暫停遠端播音失敗: %s", err)
             return False
 
+    async def async_wake(self) -> tuple[bool, str]:
+        """用 Wake-on-LAN 喚醒睡著的遠端電腦。
+
+        ★ 為什麼需要：
+          被控的 Windows 會自己睡著（.238 / .79 都發生過）。
+          睡著時所有功能都不能用 → 先喚醒再操作。
+        ★ 走 daemon 的 /wake 端點（daemon 自己組 magic packet）。
+        ★ 喚醒要時間 → 用長一點的 timeout（magic packet 送出很快，
+          但網路回應可能慢）。
+        """
+        try:
+            async with self.session.get(
+                    self._url("/wake"),
+                    timeout=aiohttp_timeout(total=30)) as resp:
+                resp.raise_for_status()
+                data = await resp.json()
+                return bool(data.get("ok")), str(data.get("message") or "")
+        except (ClientError, asyncio.TimeoutError, ValueError) as err:
+            _LOGGER.error("喚醒遠端電腦失敗: %s", err)
+            return False, str(err)
+
     async def async_audio_status(self) -> dict | None:
         """讀遠端播放狀態（position / duration / paused）。
 
@@ -369,7 +390,12 @@ class PcRemoteCoordinator(DataUpdateCoordinator):
             return False, str(err)
 
 
-def aiohttp_timeout():
-    """回傳 aiohttp 用的逾時物件。"""
+def aiohttp_timeout(total: int = 20):
+    """回傳 aiohttp 用的逾時物件。
+
+    ★ 為什麼要能調 total：
+      喚醒遠端（/wake）與播放音檔需要比較長的時間，
+      20 秒不夠時會被 aiohttp 提前砍掉 → 服務回失敗。
+    """
     import aiohttp
-    return aiohttp.ClientTimeout(total=20)
+    return aiohttp.ClientTimeout(total=total)

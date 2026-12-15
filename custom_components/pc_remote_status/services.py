@@ -22,6 +22,7 @@ from homeassistant.helpers import config_validation as cv
 import logging
 
 from .const import CONF_INSTANCE, DOMAIN
+from . import quiet_hours
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -65,6 +66,11 @@ SCHEMA_OPEN_SEARCH = vol.Schema({
 })
 
 
+# ★ 喚醒用的 schema（只需要 instance）★
+SCHEMA_INSTANCE = vol.Schema({
+    vol.Optional(CONF_INSTANCE, default=""): str,
+})
+
 def _pick_coordinators(hass: HomeAssistant, call: ServiceCall):
     """挑出要作用的 coordinator。
 
@@ -104,7 +110,29 @@ async def async_setup(hass: HomeAssistant) -> bool:
         DOMAIN, "open_chrome_search", _async_open_chrome_search,
         schema=SCHEMA_OPEN_SEARCH,
     )
+    hass.services.async_register(
+        DOMAIN, "wake", _async_wake, schema=SCHEMA_INSTANCE,
+    )
     return True
+
+
+async def _async_wake(call: ServiceCall) -> None:
+    """用 Wake-on-LAN 喚醒睡著的遠端電腦。
+
+    ★ 被控的 Windows 會自己睡著 → 睡著時所有功能（播放、抓 Chrome、截圖）
+      都不能用 → 先喚醒再操作。
+    ★ 走 daemon 的 /wake 端點（daemon 自己組 magic packet，送 UDP 9/7 廣播）。
+    ★ MAC 從 add-on 選項（pc1_mac / pc2_mac）來，程式裡不寫死。
+    """
+    hass = call.hass
+    for coordinator in _pick_coordinators(hass, call):
+        ok, msg = await coordinator.async_wake()
+        if ok:
+            _LOGGER.info("已送出喚醒封包給 %s：%s",
+                         coordinator.instance or "第一台", msg)
+        else:
+            _LOGGER.error("喚醒 %s 失敗：%s",
+                          coordinator.instance or "第一台", msg)
 
 
 async def _async_refresh(call: ServiceCall) -> None:
@@ -162,7 +190,11 @@ async def _async_broadcast(call: ServiceCall) -> None:
     ★ 走 HA 的 tts media source（media-source://tts/tts.edge_tts?message=...）
       → .70 解析成 /api/tts_proxy/xxx.mp3（免認證）→ 遠端直接 GET。
     ★ 多實例時不指定 instance → 只廣播到第一台。
+
+    ★★ 安靜時段防護（23:00-07:00）：
+      廣播會出聲 → 安靜時段直接拒絕。
     """
+    quiet_hours.guard()
     hass = call.hass
     text = (call.data.get("text") or "").strip()
     if not text:
