@@ -1,0 +1,5 @@
+{
+  "name": "PC Remote Status",
+  "render_readme": true,
+  "domains": ["pc_remote_status"]
+}

@@ -1,0 +1,13 @@
+{
+  "domain": "pc_remote_status",
+  "name": "PC Remote Status",
+  "codeowners": ["@lastdanger01"],
+  "config_flow": true,
+  "dependencies": ["http", "frontend"],
+  "documentation": "https://github.com/lastdanger01/pc-remote-status",
+  "integration_type": "service",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/lastdanger01/pc-remote-status/issues",
+  "requirements": [],
+  "version": "1.0.0"
+}

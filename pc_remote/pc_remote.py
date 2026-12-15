@@ -1,0 +1,2517 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+pc-remote — 遠端控制 Windows PC，Windows 端零殘留。
+
+原理
+----
+Windows 的 GUI 程式必須在「使用者登入的工作階段」(console session 1) 執行才看得到。
+而任何從網路/服務端進去的指令都落在 session 0。
+
+解法：用「一次呼叫、零檔案」的排程工作技巧 ——
+  1. 在 session 0 用 Register-ScheduledTask 建立一個 LogonType=Interactive 的排程工作
+  2. Start-ScheduledTask → 排程帶著互動 token → 程式跑在 session 1，畫面出現
+  3. 立刻 Unregister-ScheduledTask → Windows 上不留任何檔案或排程
+
+全部用 PowerShell inline 指令完成，不上傳任何 .ps1/.bat。
+唯一在 Windows 留下的是「當下正在執行的排程工作」，呼叫結束即刪除。
+
+用法
+----
+  curl http://127.0.0.1:8900/open?prog=calc
+  curl http://127.0.0.1:8900/close?prog=CalculatorApp.exe
+  curl http://127.0.0.1:8900/run?cmd=whoami        # 跑指令（session 0，回讀輸出）
+  curl http://127.0.0.1:8900/status
+
+安全性
+------
+- 只綁 127.0.0.1，HA 要用要走 SSH tunnel；或改成綁 0.0.0.0 + Token。
+  （用 environment 變數 PC_REMOTE_TOKEN 可啟用 token 驗證。）
+"""
+
+import base64
+import hashlib
+import http.server
+import json
+import os
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+
+WIN_IP = os.environ.get("PC_TARGET_IP", "")
+WIN_USER = os.environ.get("PC_USER", "")
+WIN_PASS = os.environ.get("PC_PASS", "")
+WIN_SESSION_USER = os.environ.get("PC_SESSION_USER", "") or WIN_USER
+TOKEN = os.environ.get("PC_REMOTE_TOKEN", "")
+
+# ★ 遠端通道（transport）★
+#
+# 兩種目標機的環境不同，通道也必須不同：
+#   smb（預設，.79）：有本機管理權 → smbclient(C$) + impacket atexec 都通。
+#   ssh（.238）：SMB 可登入但沒有管理 share（C$／ADMIN$ 皆 NT_STATUS_ACCESS_DENIED），
+#                atexec/wmiexec 全部回 DCE RPC 0x721（端點不可用）。
+#                但 OpenSSH 可用 → 改走 ssh + scp。
+# 兩條通道的對外 API 完全相同，所以同一支程式可以管多台電腦。
+TRANSPORT = os.environ.get("PC_TRANSPORT", "smb").lower()   # smb | ssh
+SSHPASS = os.environ.get("PC_SSHPASS", "/usr/bin/sshpass")
+# 遠端暫存目錄（session 1 的輸出檔都放這裡）
+REMOTE_TEMP = os.environ.get("PC_REMOTE_TEMP", "") or (
+    rf"C:\Users\{WIN_SESSION_USER}\AppData\Local\Temp" if WIN_SESSION_USER else "")
+# 遠端 Chrome 使用者資料目錄
+CHROME_UD_ENV = os.environ.get(
+    "PC_CHROME_UD", f"Users/{WIN_SESSION_USER}/AppData/Local/Google/Chrome/User Data")
+
+PY = os.environ.get("PC_PYTHON", sys.executable)
+# ★ atexec 的位置要可攜：
+#   .70 上原本是 /home/linuxbrew/.linuxbrew/bin/atexec.py
+#   搬到 .42 的 add-on 容器後 → /usr/local/bin/atexec.py
+#   → 用環境變數覆寫，不要寫死。
+ATEXEC = os.environ.get("PC_ATEXEC", "/usr/local/bin/atexec.py")
+
+
+def _scp_path(remote_path):
+    """把 Windows 路徑轉成 scp 用的形式。
+
+    為什麼需要：scp/sftp 走的是 POSIX 風格的路徑 → 反斜線會被當成跳脫字元，
+    "C:\\Users\\x\\f.txt" 會變成 "C:Usersxf.txt" → 下載回來是空/不存在。
+    必須轉成 "C:/Users/x/f.txt"。
+    """
+    return remote_path.replace("\\", "/")
+
+
+def _ssh_args():
+    """組出 ssh / scp 的引數前綴（含密碼處理）。"""
+    base = ["-o", "StrictHostKeyChecking=no",
+            "-o", "ConnectTimeout=15",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "LogLevel=ERROR"]
+    return base
+
+
+def ssh_run(command, timeout=120):
+    """走 SSH 在遠端執行指令並回傳 stdout。
+
+    用 -EncodedCommand 送出 PowerShell（UTF-16LE base64）：
+    這樣內層的引號、$、反引號都不會被 shell 拆掉。
+    """
+    if command.startswith("__PS__"):
+        script = command[len("__PS__"):]
+        enc = base64.b64encode(script.encode("utf-16-le")).decode()
+        cmd = (f"powershell -NoProfile -EncodedCommand {enc}")
+    else:
+        cmd = command
+    try:
+        p = subprocess.run(
+            ["sshpass", "-p", WIN_PASS, "ssh"] + _ssh_args()
+            + [f"{WIN_USER}@{WIN_IP}", cmd],
+            capture_output=True, timeout=timeout,
+        )
+        out = p.stdout.decode("utf-8", errors="replace") if p.stdout else ""
+        err = p.stderr.decode("utf-8", errors="replace") if p.stderr else ""
+        return out + ("\n" + err if err.strip() else "")
+    except subprocess.TimeoutExpired:
+        return "TIMEOUT"
+    except Exception as e:  # noqa: BLE001
+        return f"ERROR: {e}"
+
+
+def ssh_put(local_path, remote_path, timeout=120):
+    """用 scp 上傳檔案到遠端。"""
+    try:
+        p = subprocess.run(
+            ["sshpass", "-p", WIN_PASS, "scp"] + _ssh_args()
+            + [local_path,
+               f"{WIN_USER}@{WIN_IP}:{_scp_path(remote_path)}"],
+            capture_output=True, timeout=timeout,
+        )
+        return (p.stdout or b"").decode("utf-8", "replace") + \
+               (p.stderr or b"").decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        return "TIMEOUT"
+    except Exception as e:  # noqa: BLE001
+        return f"ERROR: {e}"
+
+
+def ssh_get(remote_path, local_path, timeout=180):
+    """用 scp 下載遠端檔案。回傳是否成功。"""
+    if os.path.exists(local_path):
+        os.unlink(local_path)
+    try:
+        subprocess.run(
+            ["sshpass", "-p", WIN_PASS, "scp"] + _ssh_args()
+            + [f"{WIN_USER}@{WIN_IP}:{_scp_path(remote_path)}", local_path],
+            capture_output=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return False
+    except Exception as e:  # noqa: BLE001
+        sys.stderr.write("[pc-remote] ssh get failed: %s\n" % e)
+        return False
+    return os.path.exists(local_path) and os.path.getsize(local_path) > 0
+
+
+def ssh_get_b64(remote_path):
+    """讀回遠端「以 base64 文字寫出」的檔案，轉成 str。
+
+    遠端 PowerShell 寫的是 base64 文字；走 SSH 取原始 bytes 再解 base64，
+    避免 shell/編碼把內容弄壞。
+    """
+    tmp = "/tmp/oc_ssh_b64.bin"
+    if not ssh_get(remote_path, tmp):
+        return None
+    try:
+        with open(tmp, "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return None
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    try:
+        return base64.b64decode(raw.strip()).decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def ssh_del(remote_path):
+    """刪掉遠端檔案。
+
+    ★ 為什麼不用 cmd.exe /c del：
+      ssh_run 把整個指令當成一個 argv 元素送過去，
+      遠端 cmd.exe 會把內層的引號再拆一次 → 路徑帶空格時就刪不掉。
+      改用 PowerShell 的 Remove-Item（走 __PS__ → -EncodedCommand）。
+    """
+    ps = f"Remove-Item -LiteralPath '{remote_path}' -Force -ErrorAction SilentlyContinue"
+    return ssh_run("__PS__" + ps)
+
+
+def atexec(command, timeout=90):
+    """在遠端 Windows 執行指令並回傳輸出。"""
+    if TRANSPORT == "ssh":
+        return ssh_run(command, timeout=timeout).strip()
+    try:
+        p = subprocess.run(
+            # ★ 用 python 執行 atexec，不靠 shebang：
+            #   shebang 路徑在不同環境不同（homebrew / alpine）→ 直接呼叫 python 最穩。
+            [PY, ATEXEC, "-codec", "big5", f"{WIN_USER}:{WIN_PASS}@{WIN_IP}", command],
+            capture_output=True, timeout=timeout,
+        )
+        # impacket 已用 -codec 內部解碼，stdout 已是 UTF-8 bytes；
+        # 本機 locale 是 ASCII，text=True 會在 decode 時爆 UnicodeDecodeError → 必須手動解。
+        out = p.stdout.decode("utf-8", errors="replace") if p.stdout else ""
+        err = p.stderr.decode("utf-8", errors="replace") if p.stderr else ""
+        noise = ("Impacket", "Creating task", "Running task", "Deleting task",
+                 "Attempting to read", "Windows >= Vista", "Decoding error",
+                 "map the result", "and then execute")
+        lines = [l for l in (out + "\n" + err).splitlines()
+                 if l.strip() and not any(n in l for n in noise)]
+        return "\n".join(lines).strip()
+    except subprocess.TimeoutExpired:
+        return "TIMEOUT"
+    except Exception as e:  # noqa: BLE001
+        return f"ERROR: {e}"
+
+
+def run_ps(ps, timeout=90):
+    """執行一段 PowerShell 並回傳輸出（session 0）。
+
+    ★ 統一用 -EncodedCommand（UTF-16LE base64）：
+      - base64 只含 A-Za-z0-9+/= → 經過 cmd.exe / ssh 都完全不會被拆引號
+      - 內層的單引號/雙引號/$/反引號/重導向都不需要跳脫
+      ★ 舊版 smb 通道用 -Command "{...}" → 引號被 cmd.exe 拆掉 →
+        症狀是「指令靜靜地沒做事」（stop flag 寫不出來就是這樣來的）。
+    """
+    enc = base64.b64encode(ps.encode("utf-16-le")).decode()
+    cmd = ("powershell -NoProfile -WindowStyle Hidden "
+           f"-EncodedCommand {enc}")
+    if TRANSPORT == "ssh":
+        return ssh_run(cmd, timeout=timeout).strip()
+    return atexec(cmd, timeout=timeout)
+
+
+def ps_quote(s):
+    """把字串安全地塞進 PowerShell 單引號字串（'' 為跳脫）。"""
+    return "'" + s.replace("'", "''") + "'"
+
+
+def is_safe_target(prog):
+    """只允許合理的執行檔名稱/路徑，避免把任意字串塞進排程工作。"""
+    if not prog or len(prog) > 260:
+        return False
+    allowed = set("abcdefghijklmnopqrstuvwxyz"
+                  "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                  "0123456789._-\\ :")
+    return all(c in allowed for c in prog) and prog.count("\\") <= 6
+
+
+def open_gui(prog, args=""):
+    """在 session 1 開啟 GUI 程式；零檔案殘留。
+
+    prog  可以是:
+      - 純檔名 (e.g. calc.exe)      -> $env:SystemRoot\\System32\\<prog>
+      - 完整路徑 (e.g. C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe)
+    args  額外引數（可空）
+    """
+    task = "OpenClawTmp"
+    if "\\" in prog:
+        exe = prog
+    else:
+        # 自行展開 System32 路徑：New-ScheduledTaskAction -Execute '...'
+        # 的參數是單引號字串，PowerShell 不會展開 $env:SystemRoot，
+        # 會把 "$env:SystemRoot\System32\calc.exe" 當成字面值存進排程工作。
+        system_root = os.environ.get("SYSTEMROOT", r"C:\Windows")
+        exe = system_root + "\\System32\\" + prog
+    # PowerShell 內用單引號字串，避免路徑中的空格與引號破壞指令
+    arg_clause = ""
+    if args:
+        arg_clause = " -Argument " + ps_quote(args)
+    # 注意：$ErrorActionPreference 必須帶 $，否則 PowerShell 會把它當成指令名而報錯。
+    # 輸出用 sentinel 前綴，避免被 PowerShell 的錯誤訊息污染解析。
+    ps = (
+        f"$ErrorActionPreference='SilentlyContinue';"
+        f"try{{Unregister-ScheduledTask -TaskName {task} -Confirm:$false -ErrorAction SilentlyContinue}}catch{{}};"
+        f"try{{"
+        f"$a=New-ScheduledTaskAction -Execute {ps_quote(exe)}{arg_clause};"
+        f"$t=New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5);"
+        f"$p=New-ScheduledTaskPrincipal -UserId {WIN_SESSION_USER} "
+        f"-LogonType Interactive -RunLevel Highest;"
+        f"Register-ScheduledTask -TaskName {task} -Action $a -Trigger $t -Principal $p -Force -ErrorAction Stop|Out-Null;"
+        f"Start-ScheduledTask -TaskName {task} -ErrorAction Stop;"
+        f"Start-Sleep -Seconds 3;"
+        f"Write-Output ('OC_LAST=' + (Get-ScheduledTaskInfo -TaskName {task}).LastTaskResult);"
+        f"}}catch{{Write-Output ('OC_ERR=' + $_.Exception.Message)}}finally{{"
+        f"try{{Unregister-ScheduledTask -TaskName {task} -Confirm:$false -ErrorAction SilentlyContinue}}catch{{}}"
+        f"}}"
+    )
+    return run_ps(ps)
+
+
+def parse_result(raw):
+    """從 atexec 輸出裡抓 OC_LAST / OC_ERR sentinel。"""
+    last, err = None, None
+    for line in (raw or "").splitlines():
+        if line.startswith("OC_LAST="):
+            last = line.split("=", 1)[1].strip()
+        elif line.startswith("OC_ERR="):
+            err = line.split("=", 1)[1].strip()
+    return last, err
+
+
+def close_gui(prog):
+    """關掉指定行程（預設 CalculatorApp.exe）。"""
+    return atexec(f'cmd.exe /c taskkill /f /im {prog}')
+
+
+# ★ Chrome 執行檔路徑（開新分頁用）★
+CHROME_EXE = os.environ.get(
+    "PC_CHROME_EXE",
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+
+
+def build_search_url(query, engine="google"):
+    """把搜尋字詞組成搜尋結果網址。
+
+    ★ 為什麼要支援多個引擎：
+      使用者要看琅琊榜 → 在 YouTube 搜尋比在 Google 搜尋有用得多。
+      實測 YouTube 搜尋會把「琅琊榜」自動改寫成「琉珀榜」（另一齣劇），
+      那是 YouTube 自己的搜尋糾錯，不是本程式造成的。
+    """
+    q = (query or "").strip()
+    if not q:
+        return ""
+    enc = urllib.parse.quote(q)
+    engine = (engine or "google").strip().lower()
+    if engine == "youtube":
+        return "https://www.youtube.com/results?search_query=" + enc
+    if engine == "bing":
+        return "https://www.bing.com/search?q=" + enc
+    if engine == "duckduckgo":
+        return "https://duckduckgo.com/?q=" + enc
+    if engine == "tw":
+        return "https://www.google.com.tw/search?q=" + enc
+    return "https://www.google.com/search?q=" + enc
+
+
+def is_safe_url(url):
+    """只允許 http/https 網址（避免把任意字串當網址執行）。"""
+    if not url or len(url) > 2000:
+        return False
+    try:
+        p = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
+    return p.scheme in ("http", "https") and bool(p.netloc)
+
+
+def open_chrome_tab(url):
+    """在遠端 Chrome 開一個新分頁（既有分頁不動）。
+
+    ★ 做法：直接跑 chrome.exe <url>。
+      Chrome 收到 URL 參數時，若該網址已開過 → 會切換到既有分頁；
+      否則開新分頁（在目前視窗）。
+    ★ 不用 UI Automation 點「新分頁」按鈕 → 不會搶焦點、不干扰使用者。
+
+    回傳 (ok, message, info)。
+    """
+    if not is_safe_url(url):
+        return False, "unsafe url", {}
+    r = open_gui(CHROME_EXE, args=url)
+    last, err = parse_result(r)
+    if last == "0":
+        return True, "opened: %s" % url, {"last": last}
+    if err:
+        return False, "open failed: %s" % err, {"last": last}
+    return False, "open failed: %s" % (r or ""), {"last": last}
+
+
+# ---------------------------------------------------------------------------
+#  在 session 1 執行 PowerShell（UIA / 截圖需要看到使用者桌面）
+# ---------------------------------------------------------------------------
+
+SESSION1_OUT = os.path.join(REMOTE_TEMP, "oc_out.txt")
+SESSION1_TABS = os.path.join(REMOTE_TEMP, "oc_tabs.txt")
+SESSION1_CLOSE_TAB = os.path.join(REMOTE_TEMP, "oc_closetab.txt")
+SESSION1_SHOT = os.path.join(REMOTE_TEMP, "oc_shot.png")
+SESSION1_LOG = os.path.join(REMOTE_TEMP, "oc_win.txt")
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+PS_ANNOTATED_SHOT = os.path.join(_HERE, "ps_annotated_shot.ps1")
+PS_TABS = os.path.join(_HERE, "ps_tabs.ps1")
+PS_CLOSE_TAB = os.path.join(_HERE, "ps_close_tab.ps1")
+
+
+def load_ps(path):
+    """讀 .ps1 並把暫存路徑佔位符換成目標機的 REMOTE_TEMP。
+
+    ★ 為什麼要換：
+      .ps1 裡的輸出路徑原本寫死成某個登入使用者的路徑，
+      但每台目標機的登入使用者不同 → 檔案會寫到不存在的目錄，
+      呼叫端永遠等不到檔案（症狀是「排程任務回 0 但沒有輸出」）。
+      與其改 .ps1 檔，不如在載入時依目標機的使用者替換掉。
+    """
+    with open(path, encoding="utf-8") as fh:
+        txt = fh.read()
+    return txt.replace("__REMOTE_TEMP__", REMOTE_TEMP)
+# 截圖開關：檔案存在 → 截圖端點改回靜態佔位圖，完全不碰遠端 Windows
+# ★ 截圖開關檔必須 per-instance ★
+# 兩台電腦各跑一個 pc-remote 實例時，如果共用同一個開關檔，
+# 關掉 A 的截圖會連 B 的截圖也關掉（而且 systemd 服務用同一個程式檔，
+# 只有環境變數不同 → 開關檔必須跟著環境變數走）。
+SCREENSHOT_OFF_FILE = os.environ.get(
+    "PC_SCREENSHOT_OFF_FILE", os.path.join(_HERE, "pc_screenshot_off"))
+
+# ★ 遠端操作一定要序列化 ★
+#
+# 服務是 ThreadingMixIn（多執行緒），但遠端這邊所有操作共用：
+#   - 同一個排程工作名 OpenClawTmp
+#   - 同一個遠端暫存檔 oc_run.ps1 / oc_shot.png / oc_win.txt
+# 兩個請求同時進來會互相踩：
+#   A 把 oc_run.ps1 刪了 → B 的排程工作找不到腳本 → B 沒有輸出檔
+#   A 的 oc_shot.png 被 B 刪掉 → A 取不到圖
+# 症狀是隨機的 500 "fetch failed" / "NT_STATUS_OBJECT_NAME_NOT_FOUND"，
+# 單獨測永遠正常，非常難查。
+#
+# 解法：全域鎖把「遠端執行 + 取回檔案」整段序列化。
+# 每次呼叫的耗時約 4 秒，序列化的代價可接受（HA 相機本來就是單一使用者）。
+_REMOTE_LOCK = threading.Lock()
+
+
+def run_in_session1(ps_script, wait=10, wait_for_file=None):
+    """在 console session 1 執行一段 PowerShell（-EncodedCommand，避免所有引號地雷）。
+
+    輸出不從 stdout 拿（排程工作的 stdout 不會回到呼叫端），
+    而是由腳本自行寫檔，再由呼叫端讀回。
+
+    wait_for_file: 給定遠端檔案路徑時，改成「輪詢檔案出現」而不是固定
+    Start-Sleep。HA 的 generic camera 只有 10 秒抓圖逾時
+    （GET_IMAGE_TIMEOUT = 10），固定 sleep 10s 會直接超時。
+    """
+    task = "OpenClawTmp"
+    # -EncodedCommand 要 UTF-16LE base64；如此一來腳本內可以自由使用
+    # 雙引號、$、反引號，完全不用跟 cmd/PowerShell 的引號規則打架。
+    enc = base64.b64encode(ps_script.encode("utf-16-le")).decode()
+    if wait_for_file:
+        # session 0 這邊輪詢檔案是否出現（500ms 一次），一出現就往下走
+        poll = (
+            f"$i=0; while($i -lt {int(wait * 2)}) {{"
+            f"if(Test-Path {ps_quote(wait_for_file)}){{break}};"
+            f"Start-Sleep -Milliseconds 500; $i++ }};"
+        )
+    else:
+        poll = f"Start-Sleep -Seconds {wait};"
+    ps = (
+        f"$ErrorActionPreference='SilentlyContinue';"
+        f"try{{Unregister-ScheduledTask -TaskName {task} -Confirm:$false -ErrorAction SilentlyContinue}}catch{{}};"
+        f"try{{"
+        f"$a=New-ScheduledTaskAction -Execute 'powershell.exe' "
+        f"-Argument '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand {enc}';"
+        f"$t=New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5);"
+        f"$p=New-ScheduledTaskPrincipal -UserId {WIN_SESSION_USER} "
+        f"-LogonType Interactive -RunLevel Highest;"
+        f"Register-ScheduledTask -TaskName {task} -Action $a -Trigger $t -Principal $p -Force -ErrorAction Stop|Out-Null;"
+        f"Start-ScheduledTask -TaskName {task} -ErrorAction Stop;"
+        f"{poll}"
+        f"Write-Output ('OC_LAST=' + (Get-ScheduledTaskInfo -TaskName {task}).LastTaskResult);"
+        f"}}catch{{Write-Output ('OC_ERR=' + $_.Exception.Message)}}finally{{"
+        f"try{{Unregister-ScheduledTask -TaskName {task} -Confirm:$false -ErrorAction SilentlyContinue}}catch{{}}"
+        f"}}"
+    )
+    return run_ps(ps)
+
+
+def run_in_session1_file(ps_script, wait=10, wait_for_file=None,
+                         name_prefix="oc_run_", uniq=None,
+                         keep_running=False, task_prefix="OpenClawTmp_",
+                         stable_name=None):
+    """在 console session 1 執行一段長 PowerShell，腳本改用檔案傳遞。
+
+    為什麼不用 -EncodedCommand：
+    Windows 命令列長度上限 8191 字元。-EncodedCommand 會把整段腳本
+    base64（UTF-16LE）膨脹約 2.67 倍，長腳本一不小心就爆掉
+    （指令被截斷 → PowerShell 解析階段就死 → 連 PNG 都沒產生，
+    錯誤訊息還不會回來，非常難查）。
+
+    解法：先用 smbclient 把 .ps1 傳到遠端暫存目錄，
+    排程工作的引數只剩短短一段 -File 路徑，命令列永遠不會超限。
+    呼叫結束後刪掉遠端 .ps1，保持零殘留。
+
+    檔名與排程工作名都帶唯一 token：即使將來沒有全域鎖，
+    兩個併發呼叫也不會互相覆蓋。
+    """
+    # ★ stable_name：重用同一個遠端檔名與排程工作名。
+    #   為什麼要重用（實測 .79 風扇狂轉的真因）：
+    #     Windows Defender 會對「新出現的檔案」做即時掃描。
+    #     每次呼叫都產生新的 oc_run_<uuid>.ps1 → Defender 每次都要重掃 →
+    #     MsMpEng 冲到 37% → 風扇狂轉。
+    #     實測（.79）：閒置時 MsMpEng 2.1% 單核，
+    #     密集觸發 3 次掃描 → 8.7% 單核（4 倍）。
+    #   → 固定檔名 → Defender 掃過一次就快取 → 負載大降。
+    #   （同一時間只會有一個呼叫：呼叫端有 _REMOTE_LOCK）
+    if stable_name:
+        uniq = "stable"
+        task = task_prefix + stable_name
+        remote_ps = os.path.join(REMOTE_TEMP, "%s.ps1" % stable_name)
+        local_ps = "/tmp/%s.ps1" % stable_name
+    else:
+        uniq = uniq or uuid.uuid4().hex[:12]
+        task = task_prefix + uniq
+        remote_ps = os.path.join(REMOTE_TEMP, "%s%s.ps1" % (name_prefix, uniq))
+        local_ps = "/tmp/%s%s.ps1" % (name_prefix, uniq)
+    # utf-8-sig：Windows PowerShell 5.1 沒有 BOM 會把 .ps1 當 ANSI 解讀
+    with open(local_ps, "w", encoding="utf-8-sig") as fh:
+        fh.write(ps_script)
+    # ★★ 內容沒變就不要重傳（Defender 的關鍵）
+    #   實測 .79：即使檔名固定，每次覆寫遠端 .ps1 仍會觸發 Defender 寫入掃描
+    #   → MsMpEng 密集觸發時仍衝到 8.7% 單核。
+    #   → 腳本內容是固定的（PS_TABS 不變）→ 用 hash 快取，
+    #     內容相同就完全跳過上傳 → Defender 完全不會被喚醒。
+    content_hash = hashlib.sha256(ps_script.encode("utf-8")).hexdigest()
+    if stable_name and _STABLE_UPLOADED.get(stable_name) == content_hash:
+        # 已上傳過且內容相同 → 跳過上傳，直接跑
+        pass
+    else:
+      _upload_local(local_ps, remote_ps)
+      if stable_name:
+          _STABLE_UPLOADED[stable_name] = content_hash
+    return _run_scheduled(ps_script, remote_ps, task, wait, wait_for_file,
+                          keep_running=keep_running, stable_name=stable_name)
+
+
+def _upload_local(local_ps, remote_ps):
+    """把本機腳本傳到遠端暫存目錄。"""
+    # 上傳（檔名必須跟排程工作的 -File 路徑一致，否則腳本找不到 → OC_LAST=4294770688）
+    if TRANSPORT == "ssh":
+        # ssh 通道沒有管理 share → 用 scp 傳到使用者的 home 底下的完整路徑
+        upout = ssh_put(local_ps, remote_ps.replace("\\", "/"), timeout=90)
+        if "ERROR" in (upout or "") or "Permission denied" in (upout or ""):
+            return "OC_ERR=upload failed: " + (upout or "").strip()
+    else:
+        remote_rel = remote_ps.replace("\\", "/")[2:]   # 去掉 C: 前綴
+        up = subprocess.run(
+            ["smbclient", f"//{WIN_IP}/C$", "-U", f"{WIN_USER}%{WIN_PASS}",
+             "-c", f'put "{local_ps}" "{remote_rel}"'],
+            capture_output=True, timeout=60)
+        upout = (up.stdout or b"").decode("utf-8", "replace")
+        if "NT_STATUS" in upout or "Error" in upout:
+            return "OC_ERR=upload failed: " + upout.strip()
+    return None
+
+
+def _run_scheduled(ps_script, remote_ps, task, wait, wait_for_file,
+                   keep_running=False, stable_name=None):
+    """在 session 1 用排程工作執行遠端腳本。"""
+    if wait_for_file:
+        poll = (
+            f"$i=0; while($i -lt {int(wait * 2)}) {{"
+            f"if(Test-Path {ps_quote(wait_for_file)}){{break}};"
+            f"Start-Sleep -Milliseconds 500; $i++ }};"
+        )
+    else:
+        poll = f"Start-Sleep -Seconds {wait};"
+    arg = ("-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass "
+           f"-File {remote_ps}")
+    # ★ keep_running=True（音訊播放器用）：
+    #   不要在 finally 裡 Unregister-ScheduledTask ——
+    #   取消註冊一個「正在執行」的排程工作會直接殺掉它 → 播放器秒退 → 沒聲音。
+    #   也不要刪掉遠端 .ps1（腳本還在跑，刪了雖然不影響但會留殘檔）。
+    #   → 播放結束後由 audio_stop / _remote_kill_playback 收尾。
+    # ★ stable_name 時不刪遠端 .ps1：
+    #   刪掉 → 每次都要重新建立 → Defender 每次都當新檔掃 → 風扇狂轉。
+    #   保留 → Defender 掃過一次就有快取 → 負載大降。
+    #   （這是 .70 端唯一會長期留在遠端的檔案，且內容固定不變。）
+    keep_ps = keep_running or bool(stable_name)
+    cleanup = ("" if keep_ps else
+               f"try{{Unregister-ScheduledTask -TaskName {task} "
+               f"-Confirm:$false -ErrorAction SilentlyContinue}}catch{{}}"
+               f"try{{Remove-Item -LiteralPath \"{remote_ps}\" "
+               f"-Force -ErrorAction SilentlyContinue}}catch{{}}")
+    if stable_name:
+        # 排程工作仍要刪（它本身不佔 CPU），只是不刪 .ps1
+        cleanup = (f"try{{Unregister-ScheduledTask -TaskName {task} "
+                   f"-Confirm:$false -ErrorAction SilentlyContinue}}catch{{}}")
+    ps = (
+        f"$ErrorActionPreference='SilentlyContinue';"
+        f"try{{Unregister-ScheduledTask -TaskName {task} -Confirm:$false -ErrorAction SilentlyContinue}}catch{{}};"
+        f"try{{"
+        f"$a=New-ScheduledTaskAction -Execute 'powershell.exe' -Argument {ps_quote(arg)};"
+        f"$t=New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5);"
+        f"$p=New-ScheduledTaskPrincipal -UserId {WIN_SESSION_USER} "
+        f"-LogonType Interactive -RunLevel Highest;"
+        f"Register-ScheduledTask -TaskName {task} -Action $a -Trigger $t -Principal $p -Force -ErrorAction Stop|Out-Null;"
+        f"Start-ScheduledTask -TaskName {task} -ErrorAction Stop;"
+        f"{poll}"
+        f"Write-Output ('OC_LAST=' + (Get-ScheduledTaskInfo -TaskName {task}).LastTaskResult);"
+        f"}}catch{{Write-Output ('OC_ERR=' + $_.Exception.Message)}}finally{{"
+        f"{cleanup}"
+        f"}}"
+    )
+    return run_ps(ps)
+
+
+def read_remote_b64(path):
+    """讀遠端檔案（內容為 base64 文字）並解碼成 str。"""
+    if TRANSPORT == "ssh":
+        return ssh_get_b64(path)
+    raw = atexec(f'cmd.exe /c type "{path}"')
+    if not raw or raw.startswith("ERROR") or raw == "TIMEOUT":
+        return None
+    try:
+        return base64.b64decode(raw.strip()).decode("utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def del_remote(path):
+    """刪掉遠端檔案。
+
+    ★ 為什麼不用 cmd.exe /c del：
+      1) ssh 通道：ssh_run 把整個指令當成一個 argv 元素送過去，
+         遠端 cmd.exe 會把內層的引號再拆一次 → 路徑帶空格時就刪不掉。
+      2) smb 通道：atexec 走 cmd.exe，'>' / '"' 同樣會被吃掉
+         → 實測刪不掉的檔案會留在遠端。
+      ★ 同一個坑讓 stop flag 刪不掉 → 播放器一開場就看到 flag → 立刻結束
+        → 表現成「按了沒聲音、行程秒退」。
+      → 統一用 run_ps（-EncodedCommand，base64 不含引號）跑 Remove-Item。
+    """
+    if TRANSPORT == "ssh":
+        return ssh_del(path)
+    return run_ps(
+        f"Remove-Item -LiteralPath \"{path}\" -Force -ErrorAction SilentlyContinue")
+
+
+def fetch_remote_file(remote_path, local_path, delete_after=False):
+    """抓遠端二進位檔（截圖用；base64 走 stdout 會太大）。
+
+    注意：smbclient 的 -m 是 client max protocol，不是 timeout；
+    給非法的數值會被忽略並印 WARNING，所以不要加 -m。
+    路徑必須相對 C$ 根目錄（去掉磁碟機代號與開頭反斜線）。
+
+    delete_after=True 時順便刪掉遠端檔。
+    刪除走 smbclient 而非 atexec：atexec 每次約 3.8 秒，
+    而 HA 的 generic camera 抓圖逾時只有 10 秒，浪費不起。
+    """
+    if TRANSPORT == "ssh":
+        ok = ssh_get(remote_path, local_path)
+        if ok and delete_after:
+            ssh_del(remote_path)
+        return ok
+    rp = remote_path.replace("\\", "/")
+    if len(rp) > 1 and rp[1] == ":":      # C:/Users/... -> Users/...
+        rp = rp[2:]
+    rp = rp.lstrip("/")
+    local_dir = os.path.dirname(local_path)
+    if local_dir and not os.path.isdir(local_dir):
+        os.makedirs(local_dir, exist_ok=True)
+    script = f'get "{rp}" "{local_path}"'
+    if delete_after:
+        script += f'; del "{rp}"'
+    cmd = ["smbclient", f"//{WIN_IP}/C$", "-U", f"{WIN_USER}%{WIN_PASS}",
+           "-c", script]
+    p = subprocess.run(cmd, capture_output=True, timeout=120)
+    out = (p.stdout or b"").decode("utf-8", errors="replace")
+    if "NT_STATUS" in out or "Error" in out:
+        sys.stderr.write("[pc-remote] smb get failed: " + out.strip() + "\n")
+    return os.path.exists(local_path) and os.path.getsize(local_path) > 0
+
+
+def write_session1_file(ps_body_writer, wait=12, wait_for_file=None,
+                        stable_name=None):
+    """在 session 1 跑一段 PS（由呼叫端給出寫檔邏輯），回傳結果字串。
+
+    ★ stable_name：重用同一個遠端 .ps1 檔名。
+      為什麼要重用（實測 .79 風扇狂轉的真因）：
+      Windows Defender 對「新出現的檔案」做即時掃描 →
+      每次呼叫都產生新檔 → Defender 每次重掃 → MsMpEng 衝到 37% → 風扇狂轉。
+      固定檔名 → 掃過一次就有快取。
+    """
+    ps_script = (
+        "$ErrorActionPreference='SilentlyContinue';"
+        "Add-Type -AssemblyName UIAutomationClient;"
+        "Add-Type -AssemblyName UIAutomationTypes;"
+        + ps_body_writer
+    )
+    r = run_in_session1_file(ps_script, wait=wait, wait_for_file=wait_for_file,
+                             stable_name=stable_name)
+    last, err = parse_result(r)
+    if err:
+        return None, err
+    return last, None
+
+
+def screenshot_enabled():
+    """截圖是否啟用。
+
+    使用者要求「不要一直截圖」時，在這裡關掉：
+    開關檔案存在 → 截圖端點回傳一張靜態佔位圖，完全不碰遠端 Windows。
+
+    為什麼在 .70 端關而不是去 HA 停掉 polling：
+    - HA 的 generic camera 每 10 秒輪詢一次，改 HA 設定要動 .storage / 重啟 HA
+      （而 HA token 目前也失效），代價大且有風險。
+    - .70 端改一下就好，不碰 HA、不重啟任何服務、不影響使用者的環境。
+    - 佔位圖讓 HA 的卡片不會變成紅色錯誤，仍是正常圖片。
+
+    開關檔案：tools/pc_screenshot_off
+    """
+    return not os.path.exists(SCREENSHOT_OFF_FILE)
+
+
+def _placeholder_png_fallback(width: int = 960, height: int = 540,
+                              rgb: tuple = (58, 62, 70)):
+    """不靠 PIL 產生一張佔位 PNG（純 zlib + struct），並畫出簡單的方塊圖案。
+
+    ★ 為什麼需要 fallback：
+      add-on 的 base image（alpine3.21 + python）不一定有 PIL。
+      沒有 PIL 時若直接回 503 → HA 的 generic camera 抓不到圖
+      → 儀表板卡片變成整張黑畫面。
+      ★ 這裡用「中灰底 + 淺色方格」而不是純黑：
+      使用者一眼就能看出「這是佔位圖，不是真的黑畫面」。
+
+    ★ 顏色刻意不用 (0,0,0)：純黑跟「截圖失敗」長得一模一樣，會誤導。
+    """
+    import struct
+    import zlib
+
+    # 中灰底 + 四個淺色方塊（做出「畫面被遮住」的視覺提示）
+    bg = bytes(rgb)
+    block = bytes((150, 152, 158))
+    raw = bytearray()
+    for y in range(height):
+        row = bytearray(b"\x00")
+        for x in range(width):
+            in_block = (120 < x < 360 or 600 < x < 840) and (240 < y < 300)
+            row += block if in_block else bg
+        raw += row
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+            + chunk(b"IEND", b""))
+
+
+# ★ 容器裡可用的中文字型（有的話就能畫中文，沒有就畫英文）
+_CJK_FONT_CANDIDATES = (
+    # ★ Alpine 的 font-wqy-zenhei 實際路徑是 /usr/share/fonts/wqy-zenhei/（沒有 truetype 層）
+    "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+)
+
+
+def _placeholder_png():
+    """產生一張「截圖已停用」的佔位圖（PNG bytes）。
+
+    ★ 三層保險，確保回的一定是合法 PNG（不會變黑畫面）：
+      1. PIL + 中文字型 → 畫中文說明
+      2. PIL + 內建點陣字型 → 畫英文說明（容器常見情況）
+      3. 純 python（無 PIL）→ 中灰底 + 方塊圖案
+    """
+    path = "/tmp/pc_shot_placeholder.png"
+    if not os.path.exists(path):
+        try:
+            from PIL import Image, ImageDraw, ImageFont
+            im = Image.new("RGB", (1920, 1080), (28, 30, 34))
+            dr = ImageDraw.Draw(im)
+
+            drawn = False
+            fp = next((p for p in _CJK_FONT_CANDIDATES
+                        if os.path.exists(p)), None)
+            if fp:
+                try:
+                    big = ImageFont.truetype(fp, 56)
+                    small = ImageFont.truetype(fp, 32)
+                    dr.text((760, 480), "Windows 桌面截圖已關閉",
+                            fill=(198, 200, 205), font=big)
+                    dr.text((700, 570), "（pc-remote 截圖開關：off）",
+                            fill=(140, 142, 148), font=small)
+                    drawn = True
+                except Exception:  # noqa: BLE001
+                    drawn = False
+
+            if not drawn:
+                # 沒有中文字型（或載入失敗）→ 用英文，內建點陣字型也能畫
+                try:
+                    big = ImageFont.load_default(size=56)
+                    small = ImageFont.load_default(size=30)
+                except TypeError:
+                    big = small = ImageFont.load_default()
+                dr.text((640, 490), "Windows screenshot is OFF",
+                        fill=(198, 200, 205), font=big)
+                dr.text((760, 570), "pc-remote screenshot switch: off",
+                        fill=(140, 142, 148), font=small)
+
+            im.save(path)
+        except Exception:  # noqa: BLE001
+            # 沒有 PIL → 純 python 產生佔位圖
+            try:
+                with open(path, "wb") as fh:
+                    fh.write(_placeholder_png_fallback())
+            except OSError:
+                return None
+    if not os.path.exists(path):
+        return None
+    with open(path, "rb") as fh:
+        return fh.read()
+def chrome_screenshot():
+    """在 session 1 擷取桌面畫面，回傳本地檔案路徑。
+
+    為什麼一定要 session 1：session 0 沒有顯示裝置，
+    CopyFromScreen 會得到全黑畫面。
+
+    為什麼要 poll 而不是固定 sleep：HA 的 generic camera 抓圖逾時只有
+    10 秒（GET_IMAGE_TIMEOUT = 10，寫死在 HA 原始碼裡，無法從 YAML 改）。
+    固定 Start-Sleep 10 會剛好超時 → 必須「檔案一出現就回」。
+
+    為什麼不在呼叫端先刪舊檔：atexec 每次約 3.8 秒，刪舊檔+刪新檔
+    會多花 7.6 秒，總時間爆掉 10 秒上限。
+    改成：舊檔由 session 1 的 PowerShell 腳本自己先刪，
+    遠端檔取回後用 smbclient 順便刪（0.05 秒）。
+
+    ★ 為什麼需要 TTL 快取（重要）：
+    HA 的 generic camera 在儀表板 picture-entity 卡片開著時，
+    會以 frame_interval = 1/framerate = 0.5 秒的間隔向 camera_proxy 要圖
+    → 每次都會打到这里 → 沒有快取的話就是「每 0.5 秒跑一次 3.6 秒的遠端截圖」，
+    遠端 Windows 會被排程工作洗版。
+    快取讓 TTL 內的重複請求直接回同一張圖，遠端執行頻率降到約每 TTL 一次。
+    """
+    if not screenshot_enabled():
+        return None, "screenshot disabled"
+
+    # TTL 快取：直接回上一張圖
+    now = time.time()
+    cached = _SHOT_CACHE.get("path")
+    if (cached and os.path.exists(cached)
+            and now - _SHOT_CACHE["ts"] < SHOT_TTL):
+        return cached, None
+
+    body = (
+        # 先刪掉舊檔，否則 poll 會誤判成「已完成」而拿到舊畫面
+        "if(Test-Path '" + SESSION1_SHOT + "'){Remove-Item '" + SESSION1_SHOT
+        + "' -Force -ErrorAction SilentlyContinue};"
+        "Add-Type -AssemblyName System.Windows.Forms;"
+        "Add-Type -AssemblyName System.Drawing;"
+        "$b=New-Object System.Drawing.Bitmap("
+        "[System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Width,"
+        "[System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Height);"
+        "$g=[System.Drawing.Graphics]::FromImage($b);"
+        "$g.CopyFromScreen(0,0,0,0,$b.Size);"
+        "$b.Save('" + SESSION1_SHOT + "',[System.Drawing.Imaging.ImageFormat]::Png);"
+        "$g.Dispose(); $b.Dispose();"
+    )
+    with _REMOTE_LOCK:
+        last, err = write_session1_file(body, wait=12, wait_for_file=SESSION1_SHOT)
+        if err:
+            return None, err
+        local = os.path.join("/tmp", "pc_shot.png")
+        if os.path.exists(local):
+            os.unlink(local)
+        ok = fetch_remote_file(SESSION1_SHOT, local, delete_after=True)
+        if not ok:
+            return None, "fetch failed"
+    _SHOT_CACHE["ts"] = time.time()
+    _SHOT_CACHE["path"] = local
+    return local, None
+
+
+def _smb_get(remote_rel, local_path, timeout=180):
+    """用 smbclient 取遠端檔案（相對於 C$ 根）。回傳是否成功。
+
+    ssh 通道沒有 C$ 管理 share → 改走「遠端先複製到 temp，再 scp 下載」。
+    """
+    if TRANSPORT == "ssh":
+        # 遠端先複製（Chrome 正在寫入時直接抓會拿到部分寫入的檔）
+        tmp_remote = f"{REMOTE_TEMP}\\oc_get_{os.getpid()}_{uuid.uuid4().hex[:8]}.bin"
+        # ssh 通道沒有 C$ 管理 share → 路徑要用完整 C:\ 開頭
+        src = remote_rel if remote_rel.startswith("C:") else f"C:\\{remote_rel}"
+        ps = (f"Copy-Item -LiteralPath '{src}' "
+              f"-Destination '{tmp_remote}' -Force -ErrorAction Stop; "
+              f"Write-Output 'OC_OK'")
+        r = ssh_run("__PS__" + ps, timeout=timeout)
+        if "OC_OK" not in (r or ""):
+            return False
+        ok = ssh_get(tmp_remote, local_path, timeout=timeout)
+        ssh_del(tmp_remote)
+        return ok
+    if os.path.exists(local_path):
+        os.unlink(local_path)
+    cmd = ["smbclient", f"//{WIN_IP}/C$", "-U", f"{WIN_USER}%{WIN_PASS}",
+           "-c", f'get "{remote_rel}" "{local_path}"']
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False
+    out = (p.stdout or b"").decode("utf-8", "replace")
+    if "NT_STATUS" in out:
+        sys.stderr.write("[pc-remote] smb get failed: " + out.strip()[:200] + "\n")
+    return os.path.exists(local_path) and os.path.getsize(local_path) > 0
+
+
+CHROME_UD = CHROME_UD_ENV
+_HIST_CACHE = {"ts": 0.0, "data": None}
+_HIST_TITLE_CACHE = {"ts": 0.0, "titles": {}}
+
+# ★ 分頁結果快取（TTL 秒）★
+#
+# 每次讀分頁都要在 Windows 跑一次排程工作（~4 秒）。
+# HA 的 sensor 每 30 秒輪詢一次，會讓使用者桌面上不斷閃出（隱藏的）主控台。
+# 加 TTL 快取：HA 輪詢期間的重複查詢直接回舊資料，
+# 遠端實際執行頻率降到約每 TTL 一次。
+# ★★★ TTL 一定要 > HA 的輪詢間隔（SCAN_INTERVAL = 30 秒）★★★
+#
+# ★★ 實測 .79 風扇狂轉的真正主因（2026-12-15）：
+#   TTL=25 秒 < 輪詢 30 秒 → 每次輪詢都 miss 快取 → 每次都在遠端
+#   真的執行排程工作 → 重寫 oc_tabs.txt → Defender 寫入掃描 →
+#   MsMpEng 持續 7~8% 單核。
+#   → TTL 拉到 90 秒（輪詢間隔的 3 倍）→ 三次輪詢只跑一次遠端。
+CHROME_TABS_TTL = float(os.environ.get("PC_CHROME_TABS_TTL", "90"))
+_CHROME_TABS_CACHE = {"ts": 0.0, "data": None}
+
+# ★ stable_name → 已上傳腳本的內容 hash（內容沒變就不重傳，
+#   避免喚醒 Windows Defender 的即時掃描 → 風扇狂轉）
+_STABLE_UPLOADED = {}
+
+# ★ 截圖 TTL 快取（秒）★
+#
+# 儀表板 picture-entity 卡片開著時，HA 會以 frame_interval = 1/framerate
+# （預設 0.5 秒）的間隔向 camera_proxy 要圖。
+# 沒有快取的話，每次都會真的跑一次 3.6 秒的遠端截圖 → 遠端被洗版。
+# 快取讓 TTL 內回同一張圖，遠端執行頻率降到約每 TTL 一次。
+SHOT_TTL = float(os.environ.get("PC_SHOT_TTL", "3"))
+_SHOT_CACHE = {"ts": 0.0, "path": None}
+
+
+def chrome_recent_history(limit=5):
+    """回傳 Chrome 最近瀏覽的 (時間字串, 標題, 網址) 清單。
+
+    為什麼需要這個：
+    Chrome 視窗不存在（已關閉）、或在最小化 / 其他虛擬桌面時，
+    UI Automation 完全取不到分頁與網址（ELCOUNT=0）。
+    但 History DB 裡的 last_visit_time 仍記錄著「最近在看什麼」——
+    這就是之前能讀出「《琅琊榜》第40集」的那筆。
+
+    走 History 而不是 session 檔：History 是 SQLite，能直接查，
+    session 檔是 SNSS 二進位，解析成本高且格式會變。
+
+    快取 60 秒，避免每次請求都拉 14MB 的 DB。
+    """
+    import sqlite3
+    import datetime
+    import shutil
+
+    now = time.time()
+    if _HIST_CACHE["data"] is not None and now - _HIST_CACHE["ts"] < 60:
+        return _HIST_CACHE["data"]
+    # 1) 找目前使用的 profile
+    profile = "Default"
+    ls_local = "/tmp/oc_local_state.json"
+    if _smb_get(f"{CHROME_UD}/Local State", ls_local, timeout=60):
+        try:
+            with open(ls_local, encoding="utf-8") as fh:
+                st = json.load(fh)
+            profile = st.get("profile", {}).get("last_used") or "Default"
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            if os.path.exists(ls_local):
+                os.unlink(ls_local)
+
+    # 2) 抓 History DB
+    db_local = "/tmp/oc_chrome_history.db"
+    if not _smb_get(f"{CHROME_UD}/{profile}/History", db_local, timeout=180):
+        _HIST_CACHE["ts"] = now
+        _HIST_CACHE["data"] = []
+        return []
+
+    out = []
+    try:
+        work = "/tmp/oc_chrome_history_copy.db"
+        shutil.copy(db_local, work)
+        con = sqlite3.connect(work)
+        base = datetime.datetime(1601, 1, 1)
+        rows = con.execute(
+            "SELECT url, title, last_visit_time FROM urls "
+            "WHERE last_visit_time > 0 ORDER BY last_visit_time DESC LIMIT ?",
+            (limit,)).fetchall()
+        for url, title, ts in rows:
+            try:
+                dt = base + datetime.timedelta(microseconds=ts)
+                tstr = dt.strftime("%m-%d %H:%M")
+            except Exception:  # noqa: BLE001
+                tstr = ""
+            out.append((tstr, (title or url), url))
+        con.close()
+        try:
+            os.unlink(work)
+        except OSError:
+            pass
+    except Exception as e:  # noqa: BLE001
+        sys.stderr.write("[pc-remote] history parse failed: %s\n" % e)
+        out = []
+    finally:
+        try:
+            os.unlink(db_local)
+        except OSError:
+            pass
+
+    _HIST_CACHE["ts"] = now
+    _HIST_CACHE["data"] = out
+    return out
+
+
+def draw_panel(png_path, title, lines, font, small):
+    """在圖片左下角畫一個黑色面板（黃框黃字）。"""
+    from PIL import Image, ImageDraw
+
+    if not lines:
+        return png_path
+    im = Image.open(png_path).convert("RGB")
+    dr = ImageDraw.Draw(im)
+    body = "\n".join(lines)
+    try:
+        bb = dr.multiline_textbbox((0, 0), body, font=small, spacing=3)
+    except Exception:  # noqa: BLE001
+        bb = (0, 0, 400, 40)
+    tb = dr.textbbox((0, 0), title, font=font)
+    pw = max(bb[2] - bb[0], tb[2] - tb[0]) + 20
+    ph = (bb[3] - bb[1]) + (tb[3] - tb[1]) + 30
+    px = 10
+    py = im.height - ph - 10
+    dr.rectangle([px, py, px + pw, py + ph], fill=(0, 0, 0),
+                 outline=(255, 235, 0), width=2)
+    dr.text((px + 10, py + 6), title, fill=(255, 235, 0), font=font)
+    dr.multiline_text((px + 10, py + 6 + (tb[3] - tb[1]) + 8), body,
+                      fill=(255, 235, 0), font=small, spacing=3)
+    im.save(png_path)
+    return png_path
+
+
+def history_urls_by_title(limit=400):
+    """回傳 {分頁標題: 網址} 對照表（來自 Chrome History DB）。
+
+    為什麼需要：UI Automation 的 omni bar 只顯示「目前分頁」的網址，
+    其他分頁只拿得到標題。要補齊每個分頁的網址，只能靠 History DB。
+
+    標題可能重複（兩個分頁同名），所以保留「最近訪問」的那筆。
+    """
+    import sqlite3
+    import datetime
+    import shutil
+
+    now = time.time()
+    if _HIST_TITLE_CACHE["titles"] and now - _HIST_TITLE_CACHE["ts"] < 60:
+        return _HIST_TITLE_CACHE["titles"]
+
+    ls_local = "/tmp/oc_local_state.json"
+    profile = "Default"
+    if _smb_get(f"{CHROME_UD}/Local State", ls_local, timeout=60):
+        try:
+            with open(ls_local, encoding="utf-8") as fh:
+                st = json.load(fh)
+            profile = st.get("profile", {}).get("last_used") or "Default"
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            if os.path.exists(ls_local):
+                os.unlink(ls_local)
+
+    db_local = "/tmp/oc_chrome_history_map.db"
+    mapping = {}
+    host_map = {}
+    if _smb_get(f"{CHROME_UD}/{profile}/History", db_local, timeout=180):
+        work = "/tmp/oc_chrome_history_map_copy.db"
+        try:
+            shutil.copy(db_local, work)
+            con = sqlite3.connect(work)
+            rows = con.execute(
+                "SELECT url, title, last_visit_time FROM urls "
+                "WHERE title IS NOT NULL AND title != '' "
+                "ORDER BY last_visit_time DESC LIMIT ?", (limit,)).fetchall()
+            for url, title, _ts in rows:
+                key = title.strip()
+                if key and key not in mapping:
+                    mapping[key] = url
+            # 後備對照表：{hostname: url}
+            # 有些頁面載入失敗（標題變成「xxx - 網路錯誤」），
+            # History 裡那一筆的 title 是 NULL → 標題比對一定失敗。
+            # 這時改用網域名稱比對分頁標題開頭的主機名。
+            hrows = con.execute(
+                "SELECT url, title FROM urls WHERE url LIKE 'http%' "
+                "ORDER BY last_visit_time DESC LIMIT ?", (limit * 4,)).fetchall()
+            for url, title in hrows:
+                host = _url_host(url)
+                if host and host not in host_map:
+                    host_map[host] = url
+            con.close()
+        except Exception as e:  # noqa: BLE001
+            sys.stderr.write("[pc-remote] history map failed: %s\n" % e)
+        finally:
+            for p2 in (work, db_local):
+                try:
+                    os.unlink(p2)
+                except OSError:
+                    pass
+
+    _HIST_TITLE_CACHE["ts"] = now
+    _HIST_TITLE_CACHE["titles"] = mapping
+    _HIST_TITLE_CACHE["hosts"] = host_map
+    return mapping
+
+
+def _url_host(url):
+    """取出網址的主機名稱（去掉 www.）。"""
+    try:
+        rest = url.split("://", 1)[-1]
+        host = rest.split("/", 1)[0].split("?", 1)[0].split(":", 1)[0]
+        return host[4:] if host.startswith("www.") else host
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _host_match_url(title, host_map):
+    """分頁標題開頭是主機名時，用主機名比對 History。
+
+    範例：標題「clock.ruentex.com.tw - 網路錯誤」
+          → 主機名 clock.ruentex.com.tw
+    """
+    if not title:
+        return ""
+    first = title.split(" ", 1)[0].strip().lower()
+    if first in host_map:
+        return host_map[first]
+    for host, url in host_map.items():
+        if first and host.lower().startswith(first) and len(first) >= 8:
+            return url
+    return ""
+
+
+def chrome_screenshot_annotated():
+    """在 session 1 擷取桌面 + 抓 Chrome 視窗資訊，在 .70 端用 PIL 標注。
+
+    為什麼不在 Windows 端畫：
+    - 遠端 PowerShell 的 System.Drawing 繪圖（TextRenderer/MeasureText）行為
+      不穩，出錯時整段腳本中止 → 圖都存不下來。
+    - .70 端有 Noto Sans CJK 字型，中文標注可靠。
+
+    流程（只有 1 次 session 1 執行，符合 HA 10 秒預算）：
+      1) session 1：CopyFromScreen 存 PNG + 把 UIA 資訊寫成 base64 文字檔
+      2) smbclient 一次抓回兩個檔（get; get; del）
+      3) .70 用 PIL 畫紅框 + 黃字標注
+    """
+    body = load_ps(PS_ANNOTATED_SHOT)
+    with _REMOTE_LOCK:
+        last, err = write_session1_file(body, wait=16, wait_for_file=SESSION1_SHOT)
+        if err:
+            return None, err
+        local = os.path.join("/tmp", "pc_shot_annotated.png")
+        if os.path.exists(local):
+            os.unlink(local)
+        ok = fetch_remote_file(SESSION1_SHOT, local, delete_after=True)
+        if not ok:
+            return None, "fetch failed"
+        # 抓視窗資訊並在 .70 端標注
+        info = fetch_remote_text(SESSION1_LOG)
+    try:
+        annotate_png(local, info)
+    except Exception as e:  # noqa: BLE001
+        sys.stderr.write("[pc-remote] annotate failed: %s\n" % e)
+    if info:
+        sys.stderr.write("[pc-remote] win info: " + info[:600] + "\n")
+
+    # 補上「最近在看什麼」（Chrome 視窗不可見/不存在時的主要線索）
+    try:
+        hist = chrome_recent_history(limit=5)
+    except Exception as e:  # noqa: BLE001
+        sys.stderr.write("[pc-remote] history failed: %s\n" % e)
+        hist = []
+    if hist:
+        from PIL import ImageFont
+        fp = ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"
+              if os.path.exists("/usr/share/fonts/opentype/noto/"
+                                "NotoSansCJK-Bold.ttc") else None)
+        try:
+            fnt = ImageFont.truetype(fp, 20) if fp else ImageFont.load_default()
+            sml = ImageFont.truetype(fp, 15) if fp else ImageFont.load_default()
+        except Exception:  # noqa: BLE001
+            fnt = ImageFont.load_default()
+            sml = fnt
+        lines = []
+        for tstr, title, url in hist:
+            lines.append(f"{tstr}  {title[:70]}")
+        draw_panel(local, "Chrome 最近瀏覽", lines, fnt, sml)
+    return local, None
+
+
+def fetch_remote_text(remote_path):
+    """用 smbclient 抓遠端文字檔（base64 內容）。"""
+    if TRANSPORT == "ssh":
+        return ssh_get_b64(remote_path)
+    rp = remote_path.replace("\\", "/")
+    if len(rp) > 1 and rp[1] == ":":
+        rp = rp[2:]
+    rp = rp.lstrip("/")
+    local = "/tmp/oc_remote_b64.txt"
+    if os.path.exists(local):
+        os.unlink(local)
+    cmd = ["smbclient", f"//{WIN_IP}/C$", "-U", f"{WIN_USER}%{WIN_PASS}",
+           "-c", f'get "{rp}" "{local}"; del "{rp}"']
+    subprocess.run(cmd, capture_output=True, timeout=60)
+    if not os.path.exists(local):
+        return None
+    with open(local, "rb") as fh:
+        raw = fh.read()
+    try:
+        return base64.b64decode(raw.strip()).decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def annotate_png(png_path, info_text):
+    """在 .70 端用 PIL 畫紅框 + 黃字標注畫面上的視窗。
+
+    資料格式（由 ps_annotated_shot.ps1 產生）：
+    W|pid|exe|L,T,WxH|vis=0/1|ico=0/1|b=0/1|視窗標題|分頁標題|網址
+    """
+    from PIL import Image, ImageDraw, ImageFont
+
+    items = []
+    browsers = []
+    for line in (info_text or "").splitlines():
+        if line.startswith("B|"):
+            # B|exe|視窗名|分頁(以 // 分隔)|網址
+            p2 = line.split("|", 4)
+            if len(p2) < 5:
+                continue
+            tabs = [t for t in p2[3].split(" // ") if t]
+            browsers.append({"exe": p2[1], "win": p2[2],
+                             "tabs": tabs, "url": p2[4]})
+            continue
+        if not line.startswith("W|"):
+            continue
+        parts = line.split("|", 10)
+        if len(parts) < 11:
+            continue
+        try:
+            l, t, wh = parts[3].split(",")
+            w, h = wh.split("x")
+            box = (int(l), int(t), int(w), int(h))
+        except ValueError:
+            continue
+        visible = parts[4].endswith("True") or parts[4] == "vis=1"
+        iconic = parts[5].endswith("True") or parts[5] == "ico=1"
+        browser = parts[6] == "b=1"
+        keep = parts[7] == "k=1"
+        title, tab, url = parts[8], parts[9], parts[10]
+        items.append({"box": box, "title": title, "tab": tab,
+                      "url": url, "visible": visible, "iconic": iconic,
+                      "browser": browser, "exe": parts[2], "keep": keep})
+    if not items and not browsers:
+        return png_path
+
+    im = Image.open(png_path).convert("RGB")
+    dr = ImageDraw.Draw(im)
+    font_path = ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"
+                 if os.path.exists("/usr/share/fonts/opentype/noto/"
+                                   "NotoSansCJK-Bold.ttc") else None)
+    try:
+        font = ImageFont.truetype(font_path, 20) if font_path else ImageFont.load_default()
+        small = ImageFont.truetype(font_path, 16) if font_path else ImageFont.load_default()
+    except Exception:  # noqa: BLE001
+        font = ImageFont.load_default()
+        small = font
+
+    for it in items:
+        x, y, w, h = it["box"]
+        # 只標「真的值得標注」的視窗：可見、有實際大小、非桌面/IME 覆蓋層
+        if not it.get("keep"):
+            continue
+        color = (255, 0, 0) if it["browser"] else (0, 160, 255)
+        dr.rectangle([x, y, x + w, y + h], outline=color, width=3)
+        label = it["tab"] or it["title"]
+        if it["url"]:
+            label += "  |  " + it["url"]
+        if not label:
+            continue
+        try:
+            bbox = dr.textbbox((0, 0), label, font=font)
+        except Exception:  # noqa: BLE001
+            bbox = (0, 0, 300, 20)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        ty = y - th - 8
+        if ty < 0:
+            ty = y + 6
+        dr.rectangle([x, ty, x + tw + 12, ty + th + 10], fill=(0, 0, 0))
+        dr.text((x + 6, ty + 3), label, fill=(255, 235, 0), font=font)
+
+    # 底部面板：瀏覽器視窗的分頁標題與網址
+    browser_lines = []
+    for br in browsers:
+        s = br["win"] or br["exe"]
+        if br["tabs"]:
+            s += "\n    " + "\n    ".join(br["tabs"])
+        if br["url"]:
+            s += "\n    " + br["url"]
+        browser_lines.append(s)
+    if not browser_lines:
+        for it in items:
+            if it["browser"] and (it["url"] or it["tab"]):
+                s = it["tab"] or it["title"]
+                if it["url"]:
+                    s += "\n    " + it["url"]
+                browser_lines.append(s)
+    if browser_lines:
+        panel = "\n".join(browser_lines)
+        try:
+            bbox = dr.multiline_textbbox((0, 0), panel, font=small, spacing=4)
+        except Exception:  # noqa: BLE001
+            bbox = (0, 0, 400, 40)
+        pw = bbox[2] - bbox[0] + 20
+        ph = bbox[3] - bbox[1] + 16
+        px = im.width - pw - 10
+        py = im.height - ph - 10
+        if px < 0:
+            px = 10
+        dr.rectangle([px, py, px + pw, py + ph], fill=(0, 0, 0),
+                     outline=(255, 235, 0), width=2)
+        dr.multiline_text((px + 10, py + 8), panel, fill=(255, 235, 0),
+                          font=small, spacing=4)
+
+    im.save(png_path)
+    return png_path
+
+
+def close_chrome_tab(title, mode="contains", index=None):
+    """關閉 Chrome 某個分頁（只關那一個，其他分頁不動）。
+
+    ★ 兩種定位方式（擇一）：
+      1. index=<int>：分頁在目標視窗內的序號（0 起算）→ 精準、不受標題影響。
+      2. title="..."：標題比對（contains / exact）。
+
+    ★ 為什麼需要 index（通用分頁開關的關鍵）：
+      使用者要「每個分頁各自有獨立開關」→ 必須能在有重複標題時
+      精準指定其中一個。實測 YouTube 還會把標題改寫
+      （搜尋「琅琊榜」→ 分頁標題變成「琉珀榜」，另一齣劇），
+      純靠標題比對會找不到或找錯。
+      index 的順序與 ps_tabs.ps1 / HA sensor 的 tabs 順序一致。
+
+    ★ 做法：UI Automation 找到 Tab 元素 → 呼叫它的「關閉」按鈕
+      （ClassName = TabCloseButton）→ InvokePattern.Invoke()。
+      ★ 為什麼不用滑鼠中鍵點擊：
+        中鍵會送出實際滑鼠事件 → 會搶焦點、可能誤點到別的程式、
+        而且會改變使用者正在看的分頁。InvokePattern 是程式化呼叫，乾淨安全。
+      ★ 為什麼不送 Ctrl+W：
+        Ctrl+W 是送給「前景視窗」→ 得先把目標分頁切到前景 →
+        會干擾使用者操作，而且 Ctrl+W 關的是前景分頁不是指定分頁。
+
+    ★ 安全性：同名分頁有多個時 → 回 ambiguous 並列出全部，不猜、不誤關。
+      → 呼叫端可以再指定更精確的標題。
+
+    回傳 (ok, message, info)。
+    """
+    import base64
+    title = (title or "").strip()
+    if index is not None and index < 0:
+        index = None
+    if index is None and not title:
+        return False, "empty title", {}
+    if mode not in ("contains", "exact"):
+        mode = "contains"
+    ps_script = load_ps(PS_CLOSE_TAB)
+    # ★ 標題走 base64 傳遞 → 不用處理引號、換行、編碼跳脫
+    b64 = base64.b64encode(title.encode("utf-8")).decode()
+    ps_script = ps_script.replace("__TITLE_B64__", b64).replace("__MODE__", mode)
+    ps_script = ps_script.replace("__INDEX__", str(index if index is not None else -1))
+    with _REMOTE_LOCK:
+        last, err = write_session1_file(
+            ps_script, wait=20, wait_for_file=SESSION1_CLOSE_TAB,
+            stable_name="oc_closetab_stable")
+        if err:
+            return False, "exec failed: %s" % err, {"last": last}
+        data = fetch_remote_text(SESSION1_CLOSE_TAB)
+        del_remote(SESSION1_CLOSE_TAB)
+    if not data:
+        return False, "read failed", {"last": last}
+    lines = [l for l in data.splitlines() if l.strip()]
+    result = "unknown"
+    closed_name = ""
+    matches = []
+    err_msg = ""
+    closed_index = None
+    tab_list = []
+    for l in lines:
+        if l.startswith("RESULT="):
+            result = l.split("=", 1)[1].strip()
+        elif l.startswith("CLOSED|"):
+            closed_name = l.split("|", 1)[1].strip()
+        elif l.startswith("CLOSED_INDEX|"):
+            try:
+                closed_index = int(l.split("|", 1)[1].strip())
+            except ValueError:
+                closed_index = None
+        elif l.startswith("MATCH|"):
+            matches.append(l.split("|", 1)[1].strip())
+        elif l.startswith("TABIDX|"):
+            # TABIDX|<idx>|<selected>|<title>
+            p = l.split("|", 3)
+            tab_list.append({"index": p[1] if len(p) > 1 else "",
+                             "selected": (p[2].lower() == "true") if len(p) > 2 else False,
+                             "title": p[3] if len(p) > 3 else ""})
+        elif l.startswith("ERROR|"):
+            err_msg = l.split("|", 1)[1].strip()
+    # ★ 分頁清單快取要失效（分頁數變了）
+    _CHROME_TABS_CACHE["ts"] = 0.0
+    _CHROME_TABS_CACHE["data"] = None
+    info = {"matches": matches, "result": result, "tabs": tab_list}
+    if closed_index is not None:
+        info["closed_index"] = closed_index
+    if result == "closed":
+        return True, "closed: %s" % closed_name, info
+    if result == "notfound":
+        if index is not None:
+            return False, "tab index not found: %s" % index, info
+        return False, "tab not found: %s" % title, info
+    if result == "ambiguous":
+        return False, ("ambiguous: %d tabs match %r" % (len(matches), title)), info
+    return False, err_msg or "close failed", info
+
+
+def chrome_tabs(force=False):
+    """用 UI Automation 讀出 Chrome/Edge 視窗的分頁標題與網址。
+
+    ★ 網址欄的正確取法（踩過坑）：
+    - `AutomationId == 'addressEditBox'` 是舊版做法，現在的 Chrome 取不到。
+    - 實際元素是 `ClassName = 'OmniboxViewViews'`、`ControlType = 'Edit'`，
+      `AutomationId` 會變（實測 `view_1012`），所以不能靠 AutomationId 篩。
+    - 值要用 `ValuePattern.Current.Value` 取。
+    - omni bar 只顯示「目前分頁」的網址；其他分頁的網址要靠 History 配對。
+
+    ★ 為什麼有 TTL 快取：
+    每次讀分頁都要在 Windows 跑一次排程工作（約 4 秒）。
+    HA 的 sensor 會定時輪詢 → 使用者桌面上不斷閃出隱藏主控台。
+    快取讓重複查詢直接回舊資料，遠端執行頻率降到約每 TTL 一次。
+    force=True 用於使用者手動查（/chrome/tabs），要最新資料。
+    """
+    now = time.time()
+    if (not force and _CHROME_TABS_CACHE["data"]
+            and now - _CHROME_TABS_CACHE["ts"] < CHROME_TABS_TTL):
+        cached = dict(_CHROME_TABS_CACHE["data"])
+        cached["cached"] = True
+        return cached
+
+    ps_script = load_ps(PS_TABS)
+    with _REMOTE_LOCK:
+        last, err = write_session1_file(
+            ps_script, wait=18, wait_for_file=SESSION1_TABS,
+            stable_name="oc_tabs_stable")
+        if err:
+            return {"error": err}
+        # 用 smbclient 讀（0.05 秒），不用 atexec（3.7 秒）
+        data = fetch_remote_text(SESSION1_TABS)
+        # 讀完就刪（ssh 通道的 fetch_remote_text 不會順便刪 → 會留殘留）
+        del_remote(SESSION1_TABS)
+    if data is None:
+        return {"error": "read failed", "last": last}
+
+    wins = []
+    cur = None
+    fg = {}
+    userfg = {}
+    focus_pid = ""
+    for line in data.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("|", 3)
+        if parts[0] == "FG":
+            # FG|<exe>|<title>|<pid>
+            fg = {"exe": parts[1] if len(parts) > 1 else "",
+                  "title": parts[2] if len(parts) > 2 else "",
+                  "pid": parts[3] if len(parts) > 3 else ""}
+            continue
+        if parts[0] == "USERFG":
+            # USERFG|<exe>|<title>|<pid>  ← Z 順序第一個可見非主控台視窗
+            userfg = {"exe": parts[1] if len(parts) > 1 else "",
+                      "title": parts[2] if len(parts) > 2 else "",
+                      "pid": parts[3] if len(parts) > 3 else ""}
+            if userfg["title"]:
+                fg = userfg
+            continue
+        if parts[0] == "FOCUS":
+            # FOCUS|<pid>  ← 有鍵盤焦點的視窗（使用者真正在看的）
+            focus_pid = parts[1] if len(parts) > 1 else ""
+            continue
+        if parts[0] == "WIN":
+            # WIN|<pid>|<exe>|<title>|<visible>|<foreground>
+            head = parts[3] if len(parts) > 3 else ""
+            extra = head.split("|")
+            cur = {"pid": parts[1], "exe": parts[2], "title": extra[0] if extra else "",
+                   "visible": (extra[1].lower() == "true") if len(extra) > 1 else True,
+                   "foreground": (extra[2].lower() == "true") if len(extra) > 2 else False,
+                   "tabs": [], "current_url": ""}
+            wins.append(cur)
+        elif parts[0] == "TAB" and cur is not None:
+            sel = parts[1] == "True"
+            cur["tabs"].append({"title": parts[2] if len(parts) > 2 else "",
+                                "selected": sel})
+        elif parts[0] == "OMNI" and cur is not None:
+            cur["current_url"] = parts[1] if len(parts) > 1 else ""
+
+    # 用 History 補上每個分頁的網址（omni bar 只給目前分頁）
+    urls = history_urls_by_title()
+    hosts = _HIST_TITLE_CACHE.get("hosts") or {}
+    for w in wins:
+        cur_url = w.get("current_url", "")
+        for t in w["tabs"]:
+            t["url"] = urls.get(t["title"], "")
+            if not t["url"]:
+                t["url"] = _prefix_match_url(t["title"], urls)
+            if not t["url"]:
+                t["url"] = _host_match_url(t["title"], hosts)
+            # 目前分頁的即時網址最準（omni bar 直接顯示），
+            # History 可能還沒有這一筆（新開的分頁）。
+            if t["selected"] and cur_url:
+                t["url"] = cur_url
+    # 有鍵盤焦點的 Chrome 視窗 = 使用者真正在看的
+    for w in wins:
+        if focus_pid and w.get("pid") == focus_pid:
+            w["foreground"] = True
+    result = {"windows": wins, "foreground": fg, "focus_pid": focus_pid, "raw": data}
+    _CHROME_TABS_CACHE["ts"] = now
+    _CHROME_TABS_CACHE["data"] = result
+    return result
+
+
+def chrome_state():
+    """回傳「螢幕上 Chrome 的目前內容」的精簡摘要。
+
+    HA 的 binary_sensor 靠這個端點更新；每分鐘輪詢一次即可。
+    回傳格式（給 HA 當 attributes 用）：
+      {
+        "foreground_app": "chrome.exe",
+        "foreground_title": "main — OpenClaw - Google Chrome",
+        "chrome_open": true,
+        "tab_count": 8,
+        "current_tab_title": "...",
+        "current_tab_url": "...",
+        "tabs": [{"title":..., "url":..., "selected":bool}, ...],
+        "screenshot_enabled": false
+      }
+    """
+    data = chrome_tabs()
+    if data.get("error"):
+        return {"error": data["error"], "chrome_open": False, "tabs": [],
+                "screenshot_enabled": screenshot_enabled()}
+    wins = data.get("windows") or []
+    fg = data.get("foreground") or {}
+    # 前景的 Chrome 視窗優先，否則用可見的第一個
+    target = None
+    for w in wins:
+        if w.get("foreground"):
+            target = w
+            break
+    if target is None:
+        for w in wins:
+            if w.get("visible"):
+                target = w
+                break
+    if target is None and wins:
+        target = wins[0]
+
+    tabs = []
+    current = {}
+    if target:
+        for t in target.get("tabs") or []:
+            item = {"title": t.get("title", ""), "url": t.get("url", ""),
+                    "selected": bool(t.get("selected"))}
+            tabs.append(item)
+            if item["selected"]:
+                current = item
+    fg_exe = (fg.get("exe") or "").lower()
+    return {
+        "foreground_app": fg.get("exe", ""),
+        "foreground_title": fg.get("title", ""),
+        "chrome_foreground": "chrome" in fg_exe or "msedge" in fg_exe,
+        "chrome_open": bool(wins),
+        "window_title": (target or {}).get("title", ""),
+        "tab_count": len(tabs),
+        "current_tab_title": current.get("title", ""),
+        "current_tab_url": current.get("url", ""),
+        "tabs": tabs,
+        "screenshot_enabled": screenshot_enabled(),
+    }
+
+
+def set_screenshot_enabled(enabled):
+    """開關截圖（供 HA 的 switch/button 控制）。
+
+    回傳 (ok, message)。
+    開啟 → 刪掉開關檔；關閉 → 建立開關檔。
+    """
+    try:
+        if enabled:
+            if os.path.exists(SCREENSHOT_OFF_FILE):
+                os.unlink(SCREENSHOT_OFF_FILE)
+            return True, "screenshot enabled"
+        if not os.path.exists(SCREENSHOT_OFF_FILE):
+            with open(SCREENSHOT_OFF_FILE, "w") as fh:
+                fh.write("")
+        return True, "screenshot disabled"
+    except OSError as e:
+        return False, "failed: %s" % e
+
+
+# ============================================================
+# ★ 音訊播放（Windows 當喇叭用）
+# ============================================================
+#
+# 為什麼自己寫而不呼叫現成播放器（.79 / .238 實測）：
+#   - WMP COM（WMPlayer.OCX）：.79 上不存在 → COM 路徑不可用
+#   - ffmpeg / ffplay / mpv：兩台都沒有
+#   - VLC：.79 有、.238 沒有 → 不能當唯一路徑
+#   → WPF MediaPlayer 是兩台都內建、唯一可行的統一方案
+#
+# ★ 三個關鍵限制（實測踩過，別改）：
+#   1. 必須在 console session 1 跑
+#      atexec 走 session 0（SYSTEM）→ 沒有音訊裝置、沒有桌面 session。
+#      必須用排程工作（LogonType Interactive）跑在使用者 session。
+#   2. MediaOpened / MediaFailed 事件在排程工作裡不會觸發
+#      → 判斷成功要看 Position 是否前進 + HasAudio 是否 True，
+#        等事件會誤判成失敗。
+#   3. WAV 不行、MP3 可以
+#      WAV(PCM) → HasAudio=False、Position 不動；
+#      同一支 MediaPlayer 播 MP3 → HasAudio=True、Position 前進。
+#      → 只支援有壓縮音軌的格式（mp3/m4a/aac/wma）。
+
+PLAY_PS = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$out = @()
+$url = '__URL__'
+$volume = __VOLUME__
+$stopfile = '__STOPFILE__'
+$volfile = '__VOLFILE__'
+
+try {
+  Add-Type -AssemblyName PresentationCore
+  # ★ 先清掉可能殘留的 stop flag
+  #   舊版 del_remote 用 cmd.exe /c del → 刪不掉 → 上一首的 flag 留在那裡
+  #   → 這次的播放器一開場就看到 flag → 立刻結束 → 表现为「沒聲音、行程秒退」。
+  try { Remove-Item -LiteralPath $stopfile -Force -ErrorAction SilentlyContinue } catch {}
+  $mp = New-Object System.Windows.Media.MediaPlayer
+  $mp.Volume = [double]$volume
+  $mp.Open([Uri]$url)
+  Start-Sleep -Milliseconds 700
+  $out += ('OPEN HasAudio=' + $mp.HasAudio + ' Dur=' + $mp.NaturalDuration)
+  # ★ 知道總長度 → 短音檔（TTS）可以用更短的取樣間隔
+  $durSec = 0
+  try {
+    if ($mp.NaturalDuration -and $mp.NaturalDuration.HasTimeSpan) {
+      $durSec = $mp.NaturalDuration.TimeSpan.TotalSeconds
+    }
+  } catch {}
+  if ($mp.HasAudio) {
+    $mp.Play()
+    $step = 700
+    if ($durSec -gt 0 -and $durSec -lt 5) { $step = 250 }
+    Start-Sleep -Milliseconds $step
+    $p1 = $mp.Position
+    Start-Sleep -Milliseconds $step
+    $p2 = $mp.Position
+    $adv = ($p2 -gt $p1)
+    # ★ 短音檔：播完時 position 會停在結尾不動 → 以「已完成」視為成功
+    #   （TTS 廣播只有 1~3 秒 → 用 2 秒的取樣間隔會誤判成失敗）
+    if ((-not $adv) -and $durSec -gt 0 -and $p2.TotalSeconds -ge ($durSec - 0.4)) {
+      $adv = $true
+      $out += 'COMPLETED'
+    }
+    $out += ('PLAY Pos1=' + $p1 + ' Pos2=' + $p2 + ' ADVANCED=' + $adv)
+  }
+  # ★ 報告先寫，再保持存活
+  #   MediaPlayer 是 .NET 物件，PowerShell 行程結束就被回收 → 聲音會停。
+  #   所以寫完報告後要卡住，等 stop flag 出現才結束。
+  $txt = $out -join "`n"
+  [System.IO.File]::WriteAllText('__OUTFILE__',
+    [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($txt)))
+  $i = 0
+  $lastvol = [double]$volume
+  # ★ 狀態檔：讓 .42 端不用跑 session-0 WMI 枚舉就知道「還在不在播」。
+  #   ★ 為什麼需要這個：
+  #     舊做法 = .42 端用 atexec 在 session 0 跑 Get-CimInstance 數行程。
+  #     問題：(1) atexec 每次約 3.5 秒 → /audio/status 很慢；
+  #            (2) session 0 看不到 session 1 的完整 CommandLine → 常常數到 0
+  #                → 明明還在播卻回 playing:false（HA 的卡片就顯示停止）。
+  #     解法 = 播放器自己每 500ms 寫一次狀態檔（位置 + 剩餘秒數），
+  #             .42 端直接讀檔 → 快且準。
+  $statefile = '__STATEFILE__'
+  try { Set-Content -LiteralPath $statefile -Value ('PLAYING 0 ' + $durSec) -Encoding ascii -ErrorAction SilentlyContinue } catch {}
+  while ($i -lt 3600) {
+    if (Test-Path $stopfile) {
+      try { Set-Content -LiteralPath $statefile -Value 'STOPPED stopflag' -Encoding ascii -ErrorAction SilentlyContinue } catch {}
+      break
+    }
+    # ★ 播完自動結束
+    #   否則 TTS / 短音檔播完後，播放器會一直等 stop flag →
+    #   行程留在遠端佔著 CPU（風扇狂轉的來源之一）。
+    try {
+      if ($mp.NaturalDuration -and $mp.NaturalDuration.HasTimeSpan -and $mp.Position.TotalSeconds -gt 0) {
+        $rem = $mp.NaturalDuration.TimeSpan.TotalSeconds - $mp.Position.TotalSeconds
+        try { Set-Content -LiteralPath $statefile -Value ('PLAYING ' + $mp.Position.TotalSeconds + ' ' + $rem) -Encoding ascii -ErrorAction SilentlyContinue } catch {}
+        if ($rem -le 0.5) {
+          $out += ('ENDED');
+          try { Set-Content -LiteralPath $statefile -Value ('ENDED ' + $mp.Position.TotalSeconds) -Encoding ascii -ErrorAction SilentlyContinue } catch {}
+          break
+        }
+      }
+    } catch {}
+    # ★ 音量即時調整：讀音量檔 → 套用（不用重播）
+    try {
+      if (Test-Path $volfile) {
+        $v = [double](Get-Content -LiteralPath $volfile -Raw -ErrorAction SilentlyContinue)
+        if ($v -ne $lastvol) { $mp.Volume = $v; $lastvol = $v }
+      }
+    } catch {}
+    Start-Sleep -Milliseconds 500
+    $i++
+  }
+  try { $mp.Stop(); $mp.Close() } catch {}
+  # 删掉 stop flag（自己清的 → 零残留）
+  try { Remove-Item -LiteralPath $stopfile -Force -ErrorAction SilentlyContinue } catch {}
+  # ★ 删掉自己的 .ps1（keep_running=True 時 .70 端不會幫忙删）
+  try { Remove-Item -LiteralPath '__SELFPATH__' -Force -ErrorAction SilentlyContinue } catch {}
+  # ★ 狀態檔留著（保留 ENDED / STOPPED 的最終狀態）
+  #   .42 端要靠它判斷「播完了」；刪掉 → 端點分不出「沒在播」和「剛播完」。
+  #   下次播放時播放器會覆寫 → 不會殘留舊狀態。
+} catch {
+  $txt = 'FAIL ' + $_.Exception.Message
+  [System.IO.File]::WriteAllText('__OUTFILE__',
+    [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($txt)))
+  try { Set-Content -LiteralPath '__STATEFILE__' -Value ('FAIL ' + $_.Exception.Message) -Encoding ascii -ErrorAction SilentlyContinue } catch {}
+}
+"""
+
+# ★ 唯一的 stop flag 路徑（固定名稱，不用每次 uuid）★
+# ★ 為什麼要固定名稱：
+#   - 每次播放都用不同 flag → .70 重啟後就不知道要停哪一個
+#   - 固定名稱 → 任何時候都能停掉「當下的那一首」
+STOP_FLAG_NAME = "oc_stop.flag"
+STOP_FLAG = os.path.join(REMOTE_TEMP, STOP_FLAG_NAME)
+# ★ 播放器狀態檔：播放器自己每 500ms 寫一次（PLAYING <pos> <remain> / ENDED / STOPPED / FAIL）
+#   ★ 為什麼不用「.42 端跑 WMI 數行程」判斷有沒有在播：
+#     atexec 在 session 0 枚舉 session 1 的 CommandLine 常常數到 0
+#     → 明明還在播卻回 playing:false（HA 卡片顯示停止）。
+#     狀態檔由播放器本人寫 → 一定準，而且讀檔比 atexec 快很多。
+# ★ 名字刻意不叫 "oc_play_state.txt"：
+#   _remote_cleanup_play_scripts() 會刪掉 'oc_play_*' glob 命中的檔案，
+#   狀態檔若落在那個 glob 內 → 停止時被一起刪掉 → /audio/status 讀不到。
+STATE_FILE_NAME = "oc_player_state.txt"
+STATE_FILE = os.path.join(REMOTE_TEMP, STATE_FILE_NAME)
+# ★ 音量檔：播放中的播放器每 500ms 讀一次 → 可即時調音量不必重播
+VOL_FILE = os.path.join(REMOTE_TEMP, "oc_volume.txt")
+
+# ★ 遠端播放程序追蹤：目前播放中的遠端 .ps1 路徑 ★
+_AUDIO_STATE = {"stopfile": None, "psfile": None, "title": None, "volume": 0.35}
+
+
+def _remote_write_volume(volume):
+    """把音量寫到遠端音量檔（播放中的播放器會即時套用）。"""
+    vol = max(0.0, min(1.0, float(volume)))
+    try:
+        if TRANSPORT == "ssh":
+            ssh_run("__PS__" + (
+                f"Set-Content -LiteralPath '{VOL_FILE}' -Value '{vol}' -Encoding ascii"))
+        else:
+            run_ps(f"Set-Content -LiteralPath \"{VOL_FILE}\" -Value '{vol}' "
+                   f"-Encoding ascii")
+    except Exception as e:  # noqa: BLE001
+        sys.stderr.write("[pc-remote] write volume failed: %s\n" % e)
+        return False
+    return True
+
+
+def audio_set_volume(volume):
+    """調整遠端音量（即時，不必重播）。"""
+    vol = max(0.0, min(1.0, float(volume)))
+    ok = _remote_write_volume(vol)
+    _AUDIO_STATE["volume"] = vol
+    return ok, ("volume=%.2f" % vol)
+
+
+def _remote_write_stop_flag(path):
+    """在遠端寫 stop flag。
+
+    ★ 為什麼不能用 cmd.exe /c echo stop > file：
+      實測 .79 → cmd.exe 的 > 重導向經 atexec 的 argv 處理後引號被吃掉
+      → 檔案根本沒產生（NT_STATUS_NO_SUCH_FILE）
+      → 播放器永遠等不到 stop → 每次播放都留下永久行程 → 疊播 + 風扇狂轉。
+      → 改用 PowerShell Set-Content -LiteralPath（實測成功）。
+    """
+    # ★ 同時把狀態檔標成 STOPPED：
+    #   播放器被 Stop-Process 強制殺掉時來不及寫狀態 → 會留 'PLAYING' 假狀態。
+    if TRANSPORT == "ssh":
+        ssh_run("__PS__" + (
+            f"Set-Content -LiteralPath '{path}' -Value 'stop' -Encoding ascii;"
+            f"Set-Content -LiteralPath '{STATE_FILE}' -Value 'STOPPED stopflag' -Encoding ascii"))
+    else:
+        # ★ 不用 ps_quote（'' 跳脫）→ 直接用雙引號包 -LiteralPath
+        run_ps(f"Set-Content -LiteralPath \"{path}\" -Value 'stop' -Encoding ascii;"
+               f"Set-Content -LiteralPath \"{STATE_FILE}\" -Value 'STOPPED stopflag' -Encoding ascii")
+
+
+def _remote_kill_playback():
+    """把所有還活著的 oc_play_*.ps1 播放器行程殺掉。
+
+    ★ 這是最後一道防線：
+      即使 stop flag 沒送到（寫入失敗、網路中斷），
+      也不能留下一個永久的 MediaPlayer 行程佔著 CPU。
+    """
+    killed = 0
+    try:
+        if TRANSPORT == "ssh":
+            out = ssh_run("__PS__" + (
+                "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | "
+                "Where-Object { $_.ProcessId -ne $PID -and "
+                "$_.CommandLine -match 'oc_play_[0-9a-f]+\\.ps1' } | "
+                "ForEach-Object { Stop-Process -Id $_.ProcessId -Force "
+                "-ErrorAction SilentlyContinue; Write-Output ('KIL ' + $_.ProcessId) }"))
+        else:
+            out = run_ps(
+                "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | "
+                "Where-Object { $_.ProcessId -ne $PID -and "
+                "$_.CommandLine -match 'oc_play_[0-9a-f]+\\.ps1' } | "
+                "ForEach-Object { Stop-Process -Id $_.ProcessId -Force "
+                "-ErrorAction SilentlyContinue; Write-Output ('KIL ' + $_.ProcessId) }")
+        killed = len([l for l in (out or "").splitlines() if l.startswith("KIL ")])
+    except Exception as e:  # noqa: BLE001
+        sys.stderr.write("[pc-remote] kill playback failed: %s\n" % e)
+    return killed
+
+
+def _remote_cleanup_play_scripts():
+    """清掉遠端殘留的 oc_play_*.ps1 / oc_play_*.txt 與 OpenClawPlay_* 排程任務。
+
+    ★ 為什麼需要：
+      播放器正常結束會自己刪 .ps1（__SELFPATH__），
+      但被 Stop-Process 強制殺掉時來不及刪 → 每次停止都留一個 .ps1。
+
+    ★★ 排程任務也要清（2026-12-15 實測 .79 風扇狂轉）：
+      播放器用 keep_running=True → 排程工作結束後不 Unregister
+      → 每次播放留一個 OpenClawPlay_* 任務 → 實測累積 11 個
+      → 這些任務檔在 Windows Defender 的掃描範圍內
+      → MsMpEng 持續佔 CPU → 風扇一直轉。
+      ★ 只在「停止」時清（此時本來就要殺掉播放器，不會誤殺正在播的）。
+    """
+    try:
+        # ★ 狀態檔不要在這裡刪：
+        #   audio_stop 已經把狀態寫成 STOPPED（用來對外回報「已停止」），
+        #   這裡再刪掉 → /audio/status 讀不到 → 分不出「沒在播」和「剛停止」。
+        #   下次播放時播放器會覆寫 → 不會殘留舊狀態。
+        cleanup_ps = (
+            "Get-ChildItem -LiteralPath '" + REMOTE_TEMP + "' "
+            "-Filter 'oc_play_*' -ErrorAction SilentlyContinue | "
+            "ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force "
+            "-ErrorAction SilentlyContinue };"
+            "Get-ScheduledTask -TaskName 'OpenClawPlay_*' "
+            "-ErrorAction SilentlyContinue | "
+            "ForEach-Object { Unregister-ScheduledTask -TaskName $_.TaskName "
+            "-Confirm:$false -ErrorAction SilentlyContinue }")
+        if TRANSPORT == "ssh":
+            ssh_run("__PS__" + cleanup_ps)
+        else:
+            run_ps(cleanup_ps)
+    except Exception as e:  # noqa: BLE001
+        sys.stderr.write("[pc-remote] cleanup play scripts failed: %s\n" % e)
+
+
+def audio_play(url, volume=0.35, wait=25, title=None):
+    """在遠端 Windows 播放 HTTP 音檔。
+
+    回傳 (ok, message, info)。
+    volume: 0.0 = 無聲（測試用），1.0 = 最大。
+
+    ★ 重要：播放前一定會先停掉上一首。
+      舊版每次播放都開一個新的永久行程 → 按幾次就同時播幾首。
+      現在改成單一播放器：新的播放會先殺掉舊的。
+    """
+    if not url.lower().startswith(("http://", "https://")):
+        return False, "url must be http(s)", {}
+    # ★ 先停掉上一首（避免疊播）
+    audio_stop(quiet=True)
+    uniq = uuid.uuid4().hex[:12]
+    outfile = os.path.join(REMOTE_TEMP, "oc_play_%s.txt" % uniq)
+    local_out = "/tmp/oc_play_%s.ps1" % uniq
+    remote_ps = os.path.join(REMOTE_TEMP, "oc_play_%s.ps1" % uniq)
+    # ★ 先把音量寫到遠端音量檔（播放器每 500ms 讀一次）
+    _remote_write_volume(volume)
+    ps = (PLAY_PS.replace("__URL__", url.replace("'", "''"))
+          .replace("__VOLUME__", str(float(volume)))
+          .replace("__STOPFILE__", STOP_FLAG)
+          .replace("__VOLFILE__", VOL_FILE)
+          .replace("__SELFPATH__", remote_ps)
+          .replace("__OUTFILE__", outfile)
+          .replace("__STATEFILE__", STATE_FILE))
+    with open(local_out, "w", encoding="utf-8-sig") as fh:
+        fh.write(ps)
+    # ★ 不用自己上傳：run_in_session1_file 會把腳本用檔案傳遞的方式上傳
+    #   （Windows 命令列長度上限 8191 字元，base64 會爆掉）
+    try:
+        run_in_session1_file(ps, wait=wait, wait_for_file=outfile,
+                             name_prefix="oc_play_", uniq=uniq,
+                             keep_running=True, task_prefix="OpenClawPlay_")
+        info = fetch_remote_text(outfile) or ""
+        del_remote(outfile)
+    finally:
+        try:
+            os.unlink(local_out)
+        except OSError:
+            pass
+    has_audio = "HasAudio=True" in info
+    advanced = "ADVANCED=True" in info
+    if has_audio and advanced:
+        _AUDIO_STATE["stopfile"] = STOP_FLAG
+        _AUDIO_STATE["psfile"] = remote_ps
+        _AUDIO_STATE["title"] = title
+        return True, "playing", {"info": info, "stopfile": STOP_FLAG}
+    # 失敗 → 順便清掉，不要留垃圾
+    del_remote(outfile)
+    _remote_kill_playback()
+    del_remote(STOP_FLAG)
+    return False, info.strip() or "no response", {"info": info}
+
+
+def audio_stop(stopfile=None, quiet=False):
+    """停止遠端播放。
+
+    ★ 三層保險（任一層成功就停）：
+      1. 寫 stop flag（正常路徑，播放器自己收尾 → 零殘留）
+      2. 直接殺掉播放器行程（flag 寫入失敗時的備援）
+      3. 清掉 flag 檔
+
+    ★ 舊版只做第 1 層，而且用 cmd.exe 重導向 → 靜靜失敗 → 停不掉。
+    """
+    sf = stopfile or _AUDIO_STATE.get("stopfile") or STOP_FLAG
+    ok = False
+    try:
+        _remote_write_stop_flag(sf)
+        ok = True
+    except Exception as e:  # noqa: BLE001
+        sys.stderr.write("[pc-remote] write stop flag failed: %s\n" % e)
+    # 等播放器自己收尾（1.5 秒），不行就殺
+    time.sleep(1.5)
+    killed = _remote_kill_playback()
+    try:
+        del_remote(sf)
+    except Exception:  # noqa: BLE001
+        pass
+    # ★ 清掉播放器自己的 .ps1
+    #   播放器正常結束時會自己刪（__SELFPATH__），
+    #   但被 Stop-Process 強制殺掉時就來不及刪 → 會留殘檔。
+    _remote_cleanup_play_scripts()
+    _AUDIO_STATE["stopfile"] = None
+    _AUDIO_STATE["psfile"] = None
+    _AUDIO_STATE["title"] = None
+    if not quiet:
+        return True, ("stopped" if ok else "stopped (forced)")
+    return True, "stopped"
+
+
+def _read_remote_state_file():
+    """讀遠端播放器狀態檔（回傳字串或 None）。
+
+    ★ 狀態檔內容格式（播放器自己寫，ascii）：
+      PLAYING <position_sec> <remain_sec>
+      ENDED <position_sec>
+      STOPPED stopflag
+      FAIL <message>
+    """
+    try:
+        if TRANSPORT == "ssh":
+            tmp = "/tmp/oc_state.txt"
+            if not ssh_get(STATE_FILE.replace("\\", "/"), tmp):
+                return None
+            with open(tmp, "rb") as fh:
+                raw = fh.read()
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return raw.decode("utf-8", "replace").strip()
+        rp = STATE_FILE.replace("\\", "/")
+        if len(rp) > 1 and rp[1] == ":":
+            rp = rp[2:]
+        rp = rp.lstrip("/")
+        local = "/tmp/oc_state.txt"
+        if os.path.exists(local):
+            os.unlink(local)
+        subprocess.run(
+            ["smbclient", f"//{WIN_IP}/C$", "-U", f"{WIN_USER}%{WIN_PASS}",
+             "-c", f'get "{rp}" "{local}"'],
+            capture_output=True, timeout=60)
+        if not os.path.exists(local):
+            return None
+        with open(local, "rb") as fh:
+            raw = fh.read()
+        return raw.decode("utf-8", "replace").strip()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def audio_status():
+    """遠端音訊狀態。
+
+    ★ 判定「還在不在播」改讀播放器自己寫的狀態檔，
+      不再用 session-0 WMI 枚舉行程：
+        - 舊做法（Get-CimInstance 數行程）常常回 0 → 明明在播卻說沒播，
+          而且 atexec 每次約 3.5 秒 → /audio/status 很慢。
+        - 狀態檔由播放器本人每 500ms 更新 → 一定準、而且快。
+    """
+    state_raw = _read_remote_state_file()
+    if state_raw:
+        head = state_raw.split()[0].upper() if state_raw.split() else ""
+        if head == "PLAYING":
+            playing = True
+        elif head in ("ENDED", "STOPPED", "FAIL"):
+            playing = False
+            _AUDIO_STATE["stopfile"] = None
+            _AUDIO_STATE["title"] = None
+        else:
+            playing = bool(_AUDIO_STATE.get("stopfile"))
+    else:
+        # 讀不到狀態檔（沒在播、或遠端暫時連不上）
+        playing = bool(_AUDIO_STATE.get("stopfile"))
+    return {
+        "playing": playing,
+        "title": _AUDIO_STATE.get("title") if playing else None,
+        "position": state_raw,
+    }
+
+
+# ★ HA 音檔解析（把 media-source:// 變成可公開 GET 的 URL）★
+#
+# 為什麼需要這一層：
+#   HA 的 /media/local/xxx 需要認證。WS media_source/resolve_media 會回
+#   「/media/local/xxx?authSig=...」—— 簽章讓任何人 GET 就能拿音檔，
+#   不需要把 HA token 給遠端 Windows。
+#   簽章 6 小時後過期 → 每次播放都重新解析，不要快取。
+HA_BASE = os.environ.get("PC_HA_BASE", "")
+HA_TOKEN_FILE = os.environ.get("PC_HA_TOKEN_FILE", "/app/ha_token.json")
+HA_TOKEN_CANDIDATES = [HA_TOKEN_FILE, "/app/ha_token.json"]
+
+
+def _ha_access_token():
+    """用 refresh token 換 HA access token。
+
+    ★ 用 urllib 而不是 curl：
+      Alpine base image 沒有 curl（而且 subprocess 呼叫外部指令較慢）。
+    """
+    import urllib.request
+    import urllib.parse
+    rt = None
+    for path in HA_TOKEN_CANDIDATES:
+        try:
+            with open(path) as fh:
+                rt = json.load(fh)["refresh_token"]
+            break
+        except (OSError, KeyError, ValueError):
+            continue
+    if not rt:
+        return None
+    try:
+        body = urllib.parse.urlencode({
+            "grant_type": "refresh_token",
+            "client_id": f"{HA_BASE.rstrip('/')}/",
+            "refresh_token": rt,
+        }).encode()
+        req = urllib.request.Request(
+            f"{HA_BASE.rstrip('/')}/auth/token", data=body, method="POST")
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode()).get("access_token")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _ha_ws_call(command, **kwargs):
+    """直接用 WebSocket 呼叫 HA 的 WS API（不依賴外部模組）。
+
+    ★ 為什麼內嵌：
+      原本是 import ha_ws42b（放在 .70 的 workspace/tools/）。
+      搬到 .42 的 add-on 容器後，那個路徑不存在 → 必須自帶。
+      ★ 只用到 media_source/resolve_media 一個指令，所以只實作最小的 client。
+
+    回傳 WS 的 result（dict）。
+    """
+    import socket
+    host = HA_BASE.split("//")[-1].split(":")[0]
+    port = int(HA_BASE.rstrip("/").rsplit(":", 1)[-1]) if ":" in HA_BASE else 8123
+    token = _ha_access_token()
+    if not token:
+        raise RuntimeError("no HA access token")
+    key = base64.b64encode(os.urandom(16)).decode()
+    sock = socket.create_connection((host, port), timeout=20)
+    try:
+        sock.send((
+            f"GET /api/websocket HTTP/1.1\r\nHost: {host}:{port}\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+            f"Authorization: Bearer {token}\r\n\r\n").encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("handshake closed")
+            buf += chunk
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        if b"101" not in head.split(b"\r\n", 1)[0]:
+            raise RuntimeError("ws handshake failed")
+
+        def send(obj):
+            data = json.dumps(obj).encode()
+            mask = os.urandom(4)
+            n = len(data)
+            if n < 126:
+                h = bytes([0x81, 0x80 | n])
+            elif n < 65536:
+                h = bytes([0x81, 0x80 | 126]) + n.to_bytes(2, "big")
+            else:
+                h = bytes([0x81, 0x80 | 127]) + n.to_bytes(8, "big")
+            sock.sendall(h + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+        def read_frame():
+            nonlocal rest
+            def rd(n):
+                nonlocal rest
+                while len(rest) < n:
+                    c = sock.recv(65536)
+                    if not c:
+                        raise RuntimeError("closed")
+                    rest += c
+                out, rest = rest[:n], rest[n:]
+                return out
+            h = rd(2)
+            ln = h[1] & 0x7F
+            if ln == 126:
+                ln = int.from_bytes(rd(2), "big")
+            elif ln == 127:
+                ln = int.from_bytes(rd(8), "big")
+            if h[1] & 0x80:
+                rd(4)
+            return json.loads(rd(ln).decode("utf-8", "replace"))
+
+        send({"type": "auth", "access_token": token})
+        for _ in range(5):
+            res = read_frame()
+            if res.get("type") == "auth_ok":
+                break
+            if res.get("type") == "auth_invalid":
+                raise RuntimeError("HA auth invalid")
+
+        msg_id = 1
+        send({"id": msg_id, "type": command, **kwargs})
+        while True:
+            res = read_frame()
+            if res.get("id") != msg_id:
+                continue
+            if not res.get("success"):
+                raise RuntimeError(json.dumps(res.get("error"), ensure_ascii=False))
+            return res.get("result")
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def resolve_ha_media(media_id):
+    """把 media-source:// ID 解析成可公開 GET 的 URL。
+
+    回傳 (ok, url_or_message)。
+
+    ★ HA 沒有 media_source 的 REST 端點，只有 WS
+      （media_source/resolve_media）→ 走 WebSocket。
+    """
+    if not media_id or not media_id.startswith("media-source://"):
+        return False, "not a media-source id"
+    try:
+        data = _ha_ws_call("media_source/resolve_media",
+                            media_content_id=media_id)
+    except Exception as e:  # noqa: BLE001
+        return False, "resolve failed: %s" % e
+    path = (data or {}).get("url") or ""
+    if not path:
+        return False, (data or {}).get("message") or "no url"
+    if path.startswith("http"):
+        return True, path
+    return True, HA_BASE.rstrip("/") + path
+
+
+def broadcast_tts(text, engine="tts.edge_tts", volume=0.35):
+    """把一段文字用 HA 的 TTS 轉成音檔，在遠端喇叭廣播。
+
+    回傳 (ok, message)。
+
+    ★ 為什麼走 media-source://tts/<engine>：
+      HA 的 TTS 就是一個 media source → media-source://tts/tts.edge_tts?message=xxx
+      resolve 出來是 /api/tts_proxy/<id>.mp3
+      ★ 實測：tts_proxy 的 URL 不需要認證（免 token 直接 GET 就是 http=200）
+        → 遠端 Windows 不需要 HA token 就能拿到音檔。
+    """
+    import urllib.parse
+    text = (text or "").strip()
+    if not text:
+        return False, "empty text"
+    media_id = ("media-source://tts/%s?message=%s&cache=true"
+                % (engine, urllib.parse.quote(text)))
+    ok, url = resolve_ha_media(media_id)
+    if not ok:
+        return False, "resolve failed: %s" % url
+    ok, msg, _info = audio_play(url, volume=volume, title=text[:40])
+    if not ok:
+        return False, "play failed: %s" % msg
+    return True, "broadcasting: %s" % text[:60]
+
+
+def _prefix_match_url(title, urls, min_len=12):
+    """標題對不上時用前綴比對。
+
+    Chrome 分頁標題常有後綴（「- YouTube - 音訊播放中」），
+    History 裡的標題沒有 → 精確比對失敗。
+    去掉常見後綴後再比對。
+    """
+    if not title:
+        return ""
+    cleaned = title
+    for suffix in (" - 音訊播放中", " - Google Chrome", " - YouTube"):
+        if cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)]
+    # 先找完全相同的 cleaned
+    if cleaned in urls:
+        return urls[cleaned]
+    # 再找以 cleaned 開頭的（分頁標題可能比 History 多一些字）
+    for key, url in urls.items():
+        if len(key) >= min_len and key.startswith(cleaned[:min_len]):
+            return url
+    return ""
+
+
+def run_cmd(cmd):
+    """跑任意指令並回讀輸出（session 0，無 GUI）。"""
+    return atexec(f'cmd.exe /c "{cmd}"')
+
+
+def status():
+    out = atexec('cmd.exe /c "query session"')
+    procs = atexec('cmd.exe /c "tasklist /fo CSV | findstr /i CalculatorApp"')
+    return {"sessions": out, "calc_procs": procs}
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("[pc-remote] " + (fmt % args) + "\n")
+
+    def _send(self, code, body, ctype="text/plain; charset=utf-8"):
+        data = body.encode("utf-8") if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _auth_ok(self):
+        if not TOKEN:
+            return True
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        supplied = (q.get("token", [""])[0]
+                    or self.headers.get("X-PC-Token", ""))
+        return supplied == TOKEN
+
+    def do_GET(self):
+        if not self._auth_ok():
+            self._send(403, "forbidden")
+            return
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        path = u.path.rstrip("/") or "/"
+
+        try:
+            if path in ("/", "/status"):
+                self._send(200, json.dumps(status(), ensure_ascii=False, indent=2),
+                           "application/json")
+            elif path == "/open":
+                prog = q.get("prog", ["calc.exe"])[0]
+                args = q.get("args", [""])[0]
+                if not is_safe_target(prog):
+                    self._send(400, "bad prog")
+                    return
+                r = open_gui(prog, args)
+                last, err = parse_result(r)
+                if last == "0":
+                    self._send(200, "LastResult=0 OK\n")
+                elif err:
+                    self._send(500, f"ERROR: {err}\n")
+                else:
+                    self._send(500, f"ERROR: unexpected output\n{r}\n")
+            elif path == "/close":
+                prog = q.get("prog", ["CalculatorApp.exe"])[0]
+                if not is_safe_target(prog):
+                    self._send(400, "bad prog")
+                    return
+                r = close_gui(prog)
+                self._send(200, f"closed: {r}\n")
+            elif path == "/chrome/tab/close":
+                title = q.get("title", [""])[0]
+                mode = (q.get("mode", ["contains"])[0] or "contains").strip().lower()
+                # ★ index：分頁序號（0 起算）→ 精準定位，可關掉重複標題的其中一頁
+                idx_raw = (q.get("index", [""])[0] or "").strip()
+                index = None
+                if idx_raw:
+                    try:
+                        index = int(idx_raw)
+                    except ValueError:
+                        index = None
+                ok, msg, info = close_chrome_tab(title, mode=mode, index=index)
+                self._send(200 if ok else 400,
+                           json.dumps({"ok": ok, "message": msg, **info},
+                                      ensure_ascii=False),
+                           "application/json")
+            elif path == "/chrome/tab/open":
+                # ★ 在 Chrome 開一個新分頁（不動既有分頁）★
+                #   url=  → 直接開指定網址
+                #   q=    → 開 Google 搜尋結果（指定搜尋字詞）
+                #   engine=google|youtube|bing → 搜尋引擎
+                url = (q.get("url", [""])[0] or "").strip()
+                query = (q.get("q", [""])[0] or "").strip()
+                engine = (q.get("engine", ["google"])[0] or "google").strip().lower()
+                if not url and not query:
+                    self._send(400, json.dumps({"ok": False, "message": "missing url or q"},
+                                               ensure_ascii=False), "application/json")
+                    return
+                if not url:
+                    url = build_search_url(query, engine)
+                if not is_safe_url(url):
+                    self._send(400, json.dumps({"ok": False, "message": "unsafe url"},
+                                               ensure_ascii=False), "application/json")
+                    return
+                ok, msg, info = open_chrome_tab(url)
+                self._send(200 if ok else 500,
+                           json.dumps({"ok": ok, "message": msg, "url": url, **info},
+                                      ensure_ascii=False),
+                           "application/json")
+            elif path == "/chrome/tabs":
+                self._send(200, json.dumps(chrome_tabs(force=True), ensure_ascii=False, indent=2),
+                           "application/json")
+            elif path == "/chrome/state":
+                self._send(200, json.dumps(chrome_state(), ensure_ascii=False),
+                           "application/json")
+            elif path == "/audio/play":
+                url = q.get("url", [""])[0]
+                media_id = q.get("media_id", [""])[0]
+                # media_id 是 media-source:// → 先解析成帶 authSig 的 URL
+                if media_id:
+                    ok, resolved = resolve_ha_media(media_id)
+                    if not ok:
+                        self._send(400, json.dumps(
+                            {"ok": False, "message": resolved},
+                            ensure_ascii=False), "application/json")
+                        return
+                    url = resolved
+                vol = q.get("volume", ["0.35"])[0]
+                try:
+                    vol = float(vol)
+                except ValueError:
+                    vol = 0.35
+                vol = max(0.0, min(1.0, vol))
+                ok, msg, info = audio_play(url, volume=vol)
+                self._send(200 if ok else 500,
+                           json.dumps({"ok": ok, "message": msg,
+                                       "info": info.get("info", "")},
+                                      ensure_ascii=False),
+                           "application/json")
+            elif path == "/audio/stop":
+                ok, msg = audio_stop(q.get("stopfile", [""])[0] or None)
+                self._send(200 if ok else 400,
+                           json.dumps({"ok": ok, "message": msg},
+                                      ensure_ascii=False),
+                           "application/json")
+            elif path == "/audio/volume":
+                raw = q.get("volume", [""])[0]
+                try:
+                    vol = float(raw)
+                except ValueError:
+                    self._send(400, "bad volume\n")
+                    return
+                ok, msg = audio_set_volume(vol)
+                self._send(200 if ok else 500,
+                           json.dumps({"ok": ok, "message": msg},
+                                      ensure_ascii=False),
+                           "application/json")
+            elif path == "/audio/broadcast":
+                # ★ 廣播：文字 → HA TTS → 遠端喇叭
+                text = (q.get("text", [""])[0] or "").strip()
+                if not text:
+                    self._send(400, "missing text\n")
+                    return
+                engine = q.get("engine", ["tts.edge_tts"])[0] or "tts.edge_tts"
+                vol = q.get("volume", ["0.35"])[0]
+                try:
+                    vol = float(vol)
+                except ValueError:
+                    vol = 0.35
+                vol = max(0.0, min(1.0, vol))
+                ok, msg = broadcast_tts(text, engine=engine, volume=vol)
+                self._send(200 if ok else 500,
+                           json.dumps({"ok": ok, "message": msg},
+                                      ensure_ascii=False),
+                           "application/json")
+            elif path == "/audio/status":
+                self._send(200, json.dumps(audio_status(), ensure_ascii=False),
+                           "application/json")
+            elif path == "/chrome/screenshot/state":
+                self._send(200, json.dumps(
+                    {"screenshot_enabled": screenshot_enabled()}, ensure_ascii=False),
+                    "application/json")
+            elif path == "/chrome/screenshot/toggle":
+                want = q.get("enabled", [""])[0].strip().lower()
+                if want in ("", "toggle"):
+                    enabled = not screenshot_enabled()
+                elif want in ("1", "true", "on", "yes"):
+                    enabled = True
+                elif want in ("0", "false", "off", "no"):
+                    enabled = False
+                else:
+                    self._send(400, "bad enabled value\n")
+                    return
+                ok, msg = set_screenshot_enabled(enabled)
+                self._send(200 if ok else 500,
+                           json.dumps({"ok": ok, "message": msg,
+                                       "screenshot_enabled": screenshot_enabled()},
+                                      ensure_ascii=False),
+                           "application/json")
+            elif path == "/chrome/screenshot":
+                local, err = chrome_screenshot()
+                if not local:
+                    self._send(500, f"ERROR: {err}\n")
+                    return
+                with open(local, "rb") as fh:
+                    data = fh.read()
+                self._send(200, data, "image/png")
+            elif path in ("/chrome/shot.png", "/chrome/screenshot.png"):
+                # 給 HA camera.generic 用的 polling 端點（回傳 image/png）
+                # 使用者要求停止截圖 → 回靜態佔位圖，不碰遠端、不耗 CPU
+                if not screenshot_enabled():
+                    ph = _placeholder_png()
+                    if ph:
+                        self._send(200, ph, "image/png")
+                        return
+                    self._send(503, "screenshot disabled\n")
+                    return
+                local, err = chrome_screenshot()
+                if not local:
+                    self._send(500, f"ERROR: {err}\n")
+                    return
+                with open(local, "rb") as fh:
+                    data = fh.read()
+                self._send(200, data, "image/png")
+            elif path in ("/chrome/shot.b64", "/chrome/screenshot.b64"):
+                # 同張圖，但以 base64 純文字回傳。
+                # 為什麼要有這支：HA 的 shell_command 若用
+                # `curl ... | base64` 這種管線，HA 可能改走 shell=False 的
+                # exec 路徑（shlex.split），管線會被拆成參數 → curl 單獨執行
+                # → stdout 直接吐 PNG 二進位 → HA 以 utf-8 解碼失敗
+                # → "Unable to handle non-utf8 output of command"。
+                # 這支讓 HA 端只要 curl 一個網址，不需管線。
+                local, err = chrome_screenshot()
+                if not local:
+                    self._send(500, f"ERROR: {err}\n")
+                    return
+                with open(local, "rb") as fh:
+                    b64 = base64.b64encode(fh.read()).decode("ascii")
+                self._send(200, b64 + "\n", "text/plain; charset=utf-8")
+            elif path in ("/chrome/shot.ann.png", "/chrome/annotated.png"):
+                # 標注版：截圖 + 在畫面上標出 Chrome 分頁標題與網址
+                if not screenshot_enabled():
+                    ph = _placeholder_png()
+                    if ph:
+                        self._send(200, ph, "image/png")
+                        return
+                    self._send(503, "screenshot disabled\n")
+                    return
+                local, err = chrome_screenshot_annotated()
+                if not local:
+                    self._send(500, f"ERROR: {err}\n")
+                    return
+                with open(local, "rb") as fh:
+                    data = fh.read()
+                self._send(200, data, "image/png")
+            elif path == "/run":
+                cmd = q.get("cmd", [""])[0]
+                if not cmd:
+                    self._send(400, "missing cmd")
+                    return
+                self._send(200, run_cmd(cmd) + "\n")
+            else:
+                self._send(404, "not found\n")
+        except Exception as e:  # noqa: BLE001
+            self._send(500, f"ERROR: {e}\n")
+
+
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PC_REMOTE_PORT", "8900"))
+    bind = os.environ.get("PC_REMOTE_BIND", "127.0.0.1")
+    srv = Server((bind, port), Handler)
+    sys.stderr.write(f"[pc-remote] listening on {bind}:{port} -> {WIN_IP}\n")
+    srv.serve_forever()

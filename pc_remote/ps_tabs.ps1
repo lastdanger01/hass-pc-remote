@@ -1,0 +1,136 @@
+$ErrorActionPreference='SilentlyContinue'
+$out = New-Object System.Collections.ArrayList
+
+Add-Type @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public class TB {
+ [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr l);
+ public delegate bool EnumWindowsProc(IntPtr h, IntPtr l);
+ [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+ [DllImport("user32.dll")] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+ [DllImport("user32.dll")] public static extern int GetWindowThreadProcessId(IntPtr h, out uint pid);
+ [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+ [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+}
+'@
+
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+
+$map = @{}
+Get-CimInstance Win32_Process | ForEach-Object { $map[[int]$_.ProcessId] = $_.Name }
+
+ # 前景視窗（使用者正在看的視窗）
+# ★ 重要：執行這段腳本的就是一個 powershell.exe，如果它的視窗搄到前景，
+#   foreground 會永遠顯示 powershell → 變成無用的假值。
+#   GetForegroundWindow 在這種情況下拿到的是「我的主控台視窗」而不是使用者的視窗。
+#   解法：用 EnumWindows 的 Z 順序（由上到下）找第一個
+#   「可見 + 有標題 + 不是我自己 + 不是主控台」的視窗 → 那就是使用者在看的那個。
+$self = $PID
+$userFgExe = ''
+$userFgTitle = ''
+$userFgPid = ''
+$cb2 = [TB+EnumWindowsProc]{
+param($h, $l)
+  try{
+    if($userFgTitle -ne ''){ return $false }   # 找到第一個就停
+    $pid2 = 0
+    [void][TB]::GetWindowThreadProcessId($h, [ref]$pid2)
+    if($pid2 -eq $self){ return $true }
+    $exe = $map[[int]$pid2]
+    if($exe -match 'powershell|cmd|conhost|wt|wezterm'){ return $true }
+    $cn = New-Object System.Text.StringBuilder 256
+    [void][TB]::GetClassName($h, $cn, 256)
+    $cls = $cn.ToString()
+    if($cls -match 'ConsoleWindowClass|CASCADIA'){ return $true }
+    if(-not [TB]::IsWindowVisible($h)){ return $true }
+    $tb = New-Object System.Text.StringBuilder 512
+    [void][TB]::GetWindowText($h, $tb, 512)
+    $t = $tb.ToString()
+    if(-not $t){ return $true }
+    $script:userFgExe = $exe
+    $script:userFgTitle = $t
+    $script:userFgPid = $pid2
+    return $false
+  }catch{ return $true }
+}
+[void][TB]::EnumWindows($cb2, [IntPtr]::Zero)
+[void]$out.Add('USERFG|' + $userFgExe + '|' + $userFgTitle + '|' + $userFgPid)
+
+$handles = New-Object System.Collections.ArrayList
+$cb = [TB+EnumWindowsProc]{
+param($h, $l)
+  try{
+    $pid2 = 0
+    [void][TB]::GetWindowThreadProcessId($h, [ref]$pid2)
+    $exe = $map[[int]$pid2]
+    if($exe -match 'chrome|msedge|chromium|brave'){
+      $cn = New-Object System.Text.StringBuilder 256
+      [void][TB]::GetClassName($h, $cn, 256)
+      if($cn.ToString() -eq 'Chrome_WidgetWin_1'){
+        $tb = New-Object System.Text.StringBuilder 512
+        [void][TB]::GetWindowText($h, $tb, 512)
+        $t = $tb.ToString()
+        if(-not $t){ return $true }   # 跳過無標題的隱藏小視窗
+        $vis = [TB]::IsWindowVisible($h)
+        $isFg = ($h -eq $fg)
+        [void]$handles.Add(@{h=$h; pid=$pid2; exe=$exe; t=$t; vis=$vis; fg=$isFg})
+      }
+    }
+  }catch{}
+  return $true
+}
+[void][TB]::EnumWindows($cb, [IntPtr]::Zero)
+
+foreach($w in $handles){
+  [void]$out.Add('WIN|' + $w.pid + '|' + $w.exe + '|' + $w.t + '|' + $w.vis + '|' + $w.fg)
+  try{
+    $el = [System.Windows.Automation.AutomationElement]::FromHandle($w.h)
+    $els = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+
+    # ★ 鍵盤焦點 = 使用者真正在看的視窗（比 GetForegroundWindow 可靠：
+    #   排程工作產生的主控台會搶走前景焦點，但不會搶走 Chrome 的鍵盤焦點）
+    try{
+      if($el.Current.HasKeyboardFocus){
+        [void]$out.Add('FOCUS|' + $w.pid)
+      }
+    }catch{}
+
+    # 分頁（ClassName 精確等於 'Tab'）+ 是否選取
+    foreach($e in $els){
+      try{
+        if($e.Current.ClassName -eq 'Tab'){
+          $sel = $false
+          try{
+            $sp = $e.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+            $sel = $sp.Current.IsSelected
+          }catch{}
+          [void]$out.Add('TAB|' + $sel + '|' + $e.Current.Name)
+        }
+      }catch{}
+    }
+
+    # 網址列：★ ClassName 是 OmniboxViewViews、ControlType 是 Edit，
+    # AutomationId 會變（view_1012），不能用 addressEditBox 篩。
+    foreach($e in $els){
+      try{
+        $c = $e.Current.ClassName
+        $t = $e.Current.ControlType.ProgrammaticName
+        if($c -notmatch 'Omnibox' -and $t -ne 'ControlType.Edit'){ continue }
+        $vp = $null
+        try{ $vp = $e.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern) }catch{}
+        if(-not $vp){ continue }
+        $val = ''
+        try{ $val = $vp.Current.Value }catch{}
+        if($val){ [void]$out.Add('OMNI|' + $val) }
+      }catch{}
+    }
+  }catch{
+    [void]$out.Add('ERR|' + $_.Exception.Message)
+  }
+}
+
+$txt = $out -join "`n"
+[IO.File]::WriteAllText('__REMOTE_TEMP__\oc_tabs.txt', [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($txt)))

@@ -1,0 +1,7 @@
+{
+  "name": "PC Remote Status",
+  "render_readme": true,
+  "domains": ["pc_remote_status"],
+  "iot_class": "local_polling",
+  "homeassistant": "2024.11.0"
+}

@@ -1,0 +1,136 @@
+"""PC Remote Status — 顯示遠端 Windows PC 上 Chrome 的內容。
+
+實體：
+  binary_sensor.pc_chrome_foreground  Chrome 是否在畫面前景（on/off）
+  sensor.pc_chrome_current_tab        目前分頁標題，attributes 帶全部分頁
+  switch.pc_screenshot                截圖開關（同時控制遠端與 HA 端輪詢）
+
+背景：資料來自 pc-remote 服務（add-on 或獨立執行，見 README）。
+該服務用 UI Automation 讀出 Chrome 分頁，並以 History DB 補齊非目前分頁的網址。
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+
+import voluptuous as vol
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import Platform
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+from .const import DOMAIN
+from .config_flow import PcRemoteStatusOptionsFlow
+from .coordinator import PcRemoteCoordinator
+from .services import async_setup as _async_setup_services
+
+_LOGGER = logging.getLogger(__name__)
+
+PLATFORMS = [Platform.BINARY_SENSOR, Platform.SENSOR, Platform.SWITCH,
+             Platform.MEDIA_PLAYER]
+
+# ★ 分頁管理器卡片 ★
+#   卡片 JS 放在整合自己的目錄 → 整合用 http 的 static path 把它伺服出去
+#   → 使用者不需要手動把檔案丟到 /config/www。
+CARD_FILENAME = "chrome-tabs-card.js"
+CARD_URL_PATH = "/pc_remote_status/chrome-tabs-card.js"
+
+
+async def async_setup(hass: HomeAssistant, config: dict) -> bool:
+    """YAML 設定時註冊服務。"""
+    await _async_setup_card(hass)
+    return await _async_setup_services(hass)
+
+
+async def _async_setup_card(hass: HomeAssistant) -> None:
+    """把分頁管理器卡片伺服出去，並自動註冊成 Lovelace 資源。
+
+    ★ 為什麼要在整合裡做：
+      讓別人安裝後「不需要再手動做任何設定」就能用卡片。
+      如果要求使用者自己去 /config/www 放檔案 + 手動加 Lovelace 資源，
+      安裝門檻會高很多，也很容易卡住。
+    """
+    # 1) 伺服卡片檔案
+    card_path = os.path.join(os.path.dirname(__file__), CARD_FILENAME)
+    if not os.path.exists(card_path):
+        _LOGGER.warning("找不到卡片檔 %s → 分頁管理器卡片不可用", card_path)
+        return
+    try:
+        from homeassistant.components.http import StaticPathConfig
+
+        await hass.http.async_register_static_paths(
+            [StaticPathConfig(CARD_URL_PATH, card_path, False)]
+        )
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.warning("無法註冊卡片靜態路徑: %s", err)
+        return
+
+    # 2) 註冊成 Lovelace 資源（storage mode 的前端才吃 resources）
+    try:
+        from homeassistant.components.lovelace import DOMAIN as LL_DOMAIN
+        from homeassistant.components.lovelace.const import LOVELACE_DATA
+
+        ll_data = hass.data.get(LOVELACE_DATA)
+        collection = getattr(ll_data, "resources", None)
+        if collection is None:
+            # YAML mode 的 Lovelace → 沒有 resources collection，跳過即可
+            _LOGGER.debug("Lovelace 非 storage mode → 不註冊卡片資源")
+            return
+        url = f"{CARD_URL_PATH}?v=1"
+        for item in collection.items:
+            if (item.get("url") or "").split("?")[0] == CARD_URL_PATH:
+                _LOGGER.debug("卡片資源已註冊")
+                return
+        await collection.async_create_item({"res_type": "module", "url": url})
+        _LOGGER.info("已註冊 Lovelace 卡片資源: %s", url)
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.warning("無法註冊 Lovelace 卡片資源: %s", err)
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """設定一個 config entry。"""
+    # 服務要註冊在 async_setup_entry：
+    # 只有 YAML 設定的整合才會呼叫 async_setup，
+    # 走 config flow 新增的整合不會 → 服務會漏掉。
+    # ★ 無條件註冊服務（不要用「refresh 已存在就跳過」）：
+    #   舊邏輯只在第一個 entry 設定時註冊一次，
+    #   之後新增的服務（例如 close_chrome_tab）在 reload config entry 時
+    #   永遠不會被註冊 → 服務呼叫找不到。
+    #   hass.services.async_register 對已註冊的服務是覆蓋（冪等），
+    #   多個 entry 各自呼叫也不會出錯。
+    await _async_setup_card(hass)
+    await _async_setup_services(hass)
+    session = async_get_clientsession(hass)
+    coordinator = PcRemoteCoordinator(hass, entry, session)
+    await coordinator.async_config_entry_first_refresh()
+    # 用 hass.data 共享，不用 entry.runtime_data（後者需要較新的 HA）
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    return True
+
+
+async def async_get_options_flow(hass: HomeAssistant,
+                                entry: ConfigEntry) -> PcRemoteStatusOptionsFlow:
+    """提供 options flow → 使用者可在 UI 改 base_url / token。
+
+    ★ 2026-12-15：pc-remote 搬到 .42 的 supervisor local add-on，
+      base_url 跟著變。沒有這個的話只能改 .storage（會被 HA 覆蓋回去）。
+    """
+    return PcRemoteStatusOptionsFlow()
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """卸載 config entry。"""
+    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unloaded:
+        coordinator = (hass.data.get(DOMAIN) or {}).pop(entry.entry_id, None)
+        if coordinator is not None:
+            await coordinator.async_close()
+    return unloaded
+
+
+CONFIG_SCHEMA = vol.Schema(
+    {DOMAIN: vol.Schema({}, extra=vol.ALLOW_EXTRA)},
+    extra=vol.ALLOW_EXTRA,
+)

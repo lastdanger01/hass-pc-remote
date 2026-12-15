@@ -1,0 +1,90 @@
+refresh:
+  name: 重新整理 Chrome 狀態
+  description: 立即向 pc-remote 服務要一次 Chrome 分頁與前景視窗狀態。
+
+set_screenshot:
+  name: 設定截圖開關
+  description: 切換 pc-remote 端截圖（不動 HA 的 camera 整合）。
+  fields:
+    enabled:
+      name: 啟用
+      description: true 開啟截圖，false 關閉截圖（回佔位圖、不碰遠端）。
+      required: true
+      type: boolean
+      default: false
+
+set_camera_polling:
+  name: 設定 HA 相機輪詢
+  description: 啟用／停用 HA 端 generic camera 整合。停用後卡片會變成「找不到實體」。
+  fields:
+    enabled:
+      name: 啟用
+      description: true 讓 HA 抓圖，false 停用整合。
+      required: true
+      type: boolean
+      default: true
+
+broadcast:
+  name: 廣播文字到 Windows 喇叭
+  description: 用 Home Assistant 的 TTS 把文字念出來，透過遠端 Windows 的喇叭播放。
+  fields:
+    text:
+      name: 文字
+      description: 要朗讀的內容。
+      required: true
+      type: string
+    volume:
+      name: 音量
+      description: 0.0 ~ 1.0。
+      required: false
+      type: number
+      default: 0.35
+
+close_chrome_tab:
+  name: 關閉指定分頁
+  description: >-
+    只關閉 Chrome 中某一個分頁，其他分頁與 Chrome 本體都不動。
+    用 index 可精準指定（分頁序號，0 起算）；用 title 則依標題比對。
+  fields:
+    index:
+      name: 分頁序號
+      description: 分頁在目標視窗內的序號（0 起算）。留空則依標題比對。
+      required: false
+      type: number
+    title:
+      name: 分頁標題
+      description: 分頁標題關鍵字。留空且有填 index 時會忽略此欄位。
+      required: false
+      type: string
+    mode:
+      name: 比對模式
+      description: contains = 標題包含該字串就算（預設）；exact = 標題必須完全相同。
+      required: false
+      type: string
+      default: contains
+
+open_chrome_tab:
+  name: 開新分頁（網址）
+  description: 在遠端 Chrome 開一個新分頁到指定網址，既有分頁不受影響。
+  fields:
+    url:
+      name: 網址
+      description: 要開啟的完整網址（http:// 或 https:// 開頭）。
+      required: true
+      type: string
+
+open_chrome_search:
+  name: 開新分頁（搜尋）
+  description: 在遠端 Chrome 開一個搜尋結果分頁，既有分頁不受影響。
+  fields:
+    query:
+      name: 搜尋字詞
+      description: 要搜尋的關鍵字。
+      required: true
+      type: string
+    engine:
+      name: 搜尋引擎
+      description: google / tw / youtube / bing / duckduckgo。
+      required: false
+      type: string
+      default: google

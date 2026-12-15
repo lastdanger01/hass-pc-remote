@@ -1,0 +1,230 @@
+"""media_player 平台：把 Windows PC 當喇叭用。
+
+  media_player.windows_speaker      （第一台 .79）
+  media_player.windows_speaker_238  （第二台 .238）
+
+★ 為什麼自建整合而不用 HA 內建：
+  HA 沒有「把音檔丟到遠端 Windows 喇叭」的整合。
+  底層走 .70 的 pc-remote 服務 /audio/play 端點。
+
+★ 播放原理（.79 / .238 實測）：
+  1. HA 端 media_content_id 是 media-source://media_source/local/<檔名>
+  2. 透過 WS media_source/resolve_media 換成 /media/local/<檔名>?authSig=...
+     → authSig 是 HA 簽的短效簽章，遠端 Windows 直接 GET 就能拿到音檔，
+       不需要把 HA token 放進 Windows。
+  3. 遠端用 WPF MediaPlayer 播那個 URL（必須在 console session 1）
+  4. /audio/stop 寫 stop flag → 遠端播放器自己結束
+
+★ 多實體：entity_id 帶 instance 後綴；第一台沿用舊 id。
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from homeassistant.components.media_player import (
+    MediaPlayerEntity,
+    MediaPlayerEntityFeature,
+    MediaPlayerState,
+)
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
+
+from .const import DOMAIN, LEGACY_ENTITY_IDS
+from .coordinator import PcRemoteCoordinator
+
+_LOGGER = logging.getLogger(__name__)
+
+# ★ 音量預設：0.35（Windows 喇叭在辦公室/家裡都不會太吵）
+DEFAULT_VOLUME = 0.35
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry,
+                            async_add_entities: AddEntitiesCallback) -> None:
+    """設定 media_player 平台。"""
+    coordinator: PcRemoteCoordinator = hass.data[DOMAIN][entry.entry_id]
+    async_add_entities([PcSpeakerMediaPlayer(coordinator)])
+
+
+class PcSpeakerMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
+    """Windows PC 喇叭。"""
+
+    _attr_name = "Windows 喇叭"
+    _attr_icon = "mdi:speaker"
+    _attr_should_poll = False
+    _attr_supported_features = (
+        MediaPlayerEntityFeature.PLAY_MEDIA
+        | MediaPlayerEntityFeature.PLAY
+        | MediaPlayerEntityFeature.PAUSE
+        | MediaPlayerEntityFeature.STOP
+        | MediaPlayerEntityFeature.VOLUME_SET
+        | MediaPlayerEntityFeature.VOLUME_MUTE
+    )
+
+    def __init__(self, coordinator: PcRemoteCoordinator) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = "pc_speaker" + coordinator.suffix
+        base = LEGACY_ENTITY_IDS.get("speaker", "media_player.windows_speaker")
+        self.entity_id = base + coordinator.suffix if coordinator.suffix else base
+        self._volume: float = DEFAULT_VOLUME
+        self._muted = False
+        self._state = MediaPlayerState.IDLE
+        self._media_title: str | None = None
+        self._media_url: str | None = None
+
+    # ---------- 狀態 ----------
+
+    @property
+    def state(self) -> str:
+        """目前狀態。"""
+        return self._state
+
+    @property
+    def volume_level(self) -> float | None:
+        """音量（0..1）。
+
+        ★ HA 在整合還沒完全就緒時可能塞 'unavailable' 字串進來 →
+          直接回傳會讓 float() 爆掉 → 整個播放失敗。
+          → 一律自己存 float。
+        """
+        return 0.0 if self._muted else float(self._volume)
+
+    @property
+    def is_volume_muted(self) -> bool:
+        """是否靜音。"""
+        return self._muted
+
+    @property
+    def media_title(self) -> str | None:
+        """目前曲目標題。"""
+        return self._media_title
+
+    @property
+    def media_content_id(self) -> str | None:
+        """目前曲目 ID。"""
+        return self._media_url
+
+    # ---------- 控制 ----------
+
+    async def async_play_media(self, media_type: str, media_id: str,
+                               **kwargs: Any) -> None:
+        """播放指定的媒體。
+
+        ★ HA 2025.12 的簽名是 (media_type, media_id, **kwargs)
+          （media_type 在前），寫錯會回 500。
+        """
+        url = await self._async_resolve_url(media_id)
+        if not url:
+            return
+        vol = self.volume_level if self.volume_level is not None else DEFAULT_VOLUME
+        ok, msg = await self.coordinator.async_audio_play(url, volume=vol)
+        if ok:
+            self._state = MediaPlayerState.PLAYING
+            self._media_title = media_id.rsplit("/", 1)[-1]
+            self._media_url = media_id
+        else:
+            self._state = MediaPlayerState.IDLE
+            self._media_title = None
+
+    async def _async_resolve_url(self, media_id: str) -> str | None:
+        """把 media-source:// ID 換成遠端可 GET 的 HTTP URL。
+
+        ★ 為什麼要這一步：
+          /media/local/xxx 需要認證（token 或 authSig）。
+          authSig 是 HA 簽的、綁定路徑的短效簽章 →
+          遠端 Windows 直接 GET 就能拿到音檔，不必把 HA token 給它。
+          若 media_id 已經是 http(s) → 直接用。
+
+        ★ 用 HA 自己的 media_source helper + http.auth.async_sign_path：
+          - async_resolve_media → 路徑（/media/local/xxx）
+          - async_sign_path     → 加上 authSig 簽章（遠端免 token 就能 GET）
+          不要用外部 WS 工具 —— 那是外部主機上的路徑，在 HA 容器內不存在。
+          簽名：async_resolve_media(hass, media_content_id, target_media_player)
+        """
+        if media_id.startswith(("http://", "https://")):
+            return media_id
+        if not media_id.startswith("media-source://"):
+            return None
+        try:
+            from homeassistant.components.media_source import async_resolve_media
+            resolved = await async_resolve_media(
+                self.hass, media_id, self.entity_id)
+        except Exception:  # noqa: BLE001
+            return None
+        if not resolved:
+            return None
+        # ★ PlayMedia 是 dataclass，不是 dict → 用屬性取，不是 ["url"]
+        path = getattr(resolved, "url", "") or ""
+        if not path:
+            return None
+        if path.startswith("http"):
+            return path
+        # 簽章 → 遠端 Windows 直接 GET 就能拿到音檔，不必給它 HA token
+        try:
+            from datetime import timedelta
+            from homeassistant.components.http.auth import async_sign_path
+            signed = async_sign_path(self.hass, path, timedelta(hours=6))
+        except Exception:  # noqa: BLE001
+            signed = path
+        # ★ HA 2025.12 的 hass.config.api 是 ApiConfig，只有 host/port/use_ssl，
+        #   沒有 base_url → 取它會直接 AttributeError（播放整個失敗）。
+        #
+        # ★ base 怎麼選（順序很重要）：
+        #   1. hass.config.internal_url：使用者有設就用它。
+        #   2. 從 coordinator.base_url 推導 HA 自己的內網位址。
+        #      coordinator.base_url 是 pc-remote 的位址（例如 http://192.168.31.100:8900）
+        #      → 同一台 HA 主機 → 把 port 換成 8123 就是 HA 的 API 位址。
+        #   3. 都不行 → 無法簽章（會記錄警告）。
+        #   ★ 為什麼不要用 external_url：
+        #     這台 HA 的 external_url 是 https://lasteric.duckdns.org:4321（反向代理），
+        #     遠端 Windows 走外部網域 + HTTPS → 慢、可能拿不到 /media/local 的 authSig，
+        #     而且 HA OS 上那個 port 是 proxy 的 → 會 404。
+        #     遠端電腦在同網段 → 直接用內網 IP 最快最穩。
+        base = getattr(self.hass.config, "internal_url", None)
+        if not base:
+            import re
+            bu = getattr(self.coordinator, "base_url", "") or ""
+            m = re.match(r"https?://([^:/]+)", bu)
+            if m:
+                base = "http://%s:8123" % m.group(1)
+        if not base:
+            # 連 coordinator 的 host 都推不出來 → 沒有可用的 HA 位址
+            # ★ 不要寫死任何 IP：這支程式要能給別人安裝。
+            _LOGGER.warning("無法決定 Home Assistant 的內網位址，媒體簽章可能失效")
+            return signed
+        return base.rstrip("/") + signed
+
+    async def async_media_pause(self) -> None:
+        """暫停。"""
+        self._state = MediaPlayerState.PAUSED
+
+    async def async_media_play(self) -> None:
+        """繼續播放。"""
+        self._state = MediaPlayerState.PLAYING
+
+    async def async_stop(self) -> None:
+        """停止播放。"""
+        await self.coordinator.async_audio_stop()
+        self._state = MediaPlayerState.IDLE
+        self._media_title = None
+
+    async def async_set_volume_level(self, volume: float) -> None:
+        """設定音量。
+
+        ★ 必須真的送到遠端：
+          HA 端的 media_player 只存在自己的 _volume 狀態，
+          遠端 MediaPlayer 不會自動知道 → 音量條會「看起來有動但沒聲音變化」。
+        """
+        self._volume = max(0.0, min(1.0, float(volume)))
+        if self._volume > 0:
+            self._muted = False
+        await self.coordinator.async_audio_set_volume(self._volume)
+
+    async def async_mute(self, mute: bool) -> None:
+        """靜音 / 取消靜音。"""
+        self._muted = bool(mute)
+        await self.coordinator.async_audio_set_volume(
+            0.0 if self._muted else self._volume)

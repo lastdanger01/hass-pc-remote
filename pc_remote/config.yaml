@@ -1,0 +1,59 @@
+name: PC Remote
+version: "1.0.0"
+slug: pc_remote
+description: >-
+  遠端控制 Windows PC：列出 Chrome 分頁、單獨關閉任一分頁、開搜尋分頁、
+  擷取桌面截圖、把 Windows 當喇叭播音。Windows 端零殘留。
+url: https://github.com/lastdanger01/hass-pc-remote
+arch:
+  - amd64
+startup: application
+boot: auto
+init: false
+host_network: true
+ports:
+  8900/tcp: 8900
+  8901/tcp: 8901
+ports_description:
+  8900/tcp: 第一台 PC 的遠端控制 API
+  8901/tcp: 第二台 PC 的遠端控制 API（選用）
+# ★ 刻意不設 watchdog：
+#   watchdog 連不上埠就判定 add-on 不健康 → supervisor 一直重啟。
+#   使用者常常「先安裝、之後才填 IP」→ 這時 8900 沒有 daemon 在聽。
+#   daemon 真的死掉時，entrypoint.sh 會讓容器結束 → supervisor 一樣會拉回來。
+options:
+  # ── 第一台 PC（必填）────────────────────────────────
+  pc1_ip: ""
+  pc1_user: ""
+  pc1_password: ""
+  pc1_session_user: ""
+  pc1_transport: smb
+  pc1_token: ""
+  # ── 第二台 PC（選用，留空 = 不啟用）───────────────────
+  pc2_ip: ""
+  pc2_user: ""
+  pc2_password: ""
+  pc2_session_user: ""
+  pc2_transport: ssh
+  pc2_token: ""
+  # ── Home Assistant（音訊播放需要）────────────────────
+  # ★ 不填也能用，只是「Windows 當喇叭播音」不可用。
+  ha_base_url: "http://homeassistant:8123"
+  ha_refresh_token: ""
+# ★ 需要用到 Home Assistant API（音訊播放時呼叫 HA 的 TTS 取得音檔網址）
+homeassistant_api: true
+schema:
+  pc1_ip: str
+  pc1_user: str
+  pc1_password: password
+  pc1_session_user: str
+  pc1_transport: list(smb|ssh)
+  pc1_token: password
+  pc2_ip: str
+  pc2_user: str
+  pc2_password: password
+  pc2_session_user: str
+  pc2_transport: list(smb|ssh)
+  pc2_token: password
+  ha_base_url: str
+  ha_refresh_token: password
