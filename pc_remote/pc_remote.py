@@ -2938,6 +2938,67 @@ def run_cmd(cmd):
     return atexec(f'cmd.exe /c "{cmd}"')
 
 
+# ★ 電源動作：關機／重啟／睡眠／休眠／登出／取消
+#   ★ 為什麼要有延遲（delay）：
+#     關機是不可逆的（沒存檔的東西會不見）。
+#     → 預設給 60 秒倒數 → 按錯還能取消（shutdown /a）。
+#     → 使用者要「立刻」關才把 delay 設 0。
+#   ★ 為什麼不預設 /f：
+#     /f 會強制結束應用程式 → 未存檔資料直接消失。
+#     → 預設不強制，讓 Windows 自己做關機流程（會提示存檔）。
+POWER_ACTIONS = {
+    "shutdown": "shutdown.exe /s",
+    "reboot": "shutdown.exe /r",
+    "off": "shutdown.exe /s /f",
+    "sleep": "rundll32.exe powrprof.dll,SetSuspendState 0,1,0",
+    "hibernate": "shutdown.exe /h",
+    "logoff": "shutdown.exe /l",
+    "cancel": "shutdown.exe /a",
+}
+
+
+def power_action(action="shutdown", delay=60):
+    """對遠端 Windows 下達電源指令。
+
+    回傳 (ok, message, info)。
+
+    ★ 走 run_ps（-EncodedCommand）：
+      這樣內層引號、$、反引號都不會被 cmd.exe / ssh 拆掉。
+    ★ sleep 用 rundll32 SetSuspendState（與 session 1 播放器相同的方式）。
+    """
+    act = (action or "shutdown").strip().lower()
+    if act not in POWER_ACTIONS:
+        return False, "unknown action: %s" % act, {}
+    cmd = POWER_ACTIONS[act]
+    # ★ 只有需要倒數的動作（關機／重啟／登出）才加 /t
+    if act in ("shutdown", "reboot", "off", "logoff"):
+        try:
+            d = max(0, int(delay))
+        except (TypeError, ValueError):
+            d = 60
+        cmd += " /t %d" % d
+    ps = ("$ErrorActionPreference='SilentlyContinue';"
+          "Start-Process -FilePath 'cmd.exe' -ArgumentList '/c %s' "
+          "-WindowStyle Hidden; 'POWER_SENT'" % cmd)
+    try:
+        out = run_ps(ps, timeout=60)
+    except Exception as e:  # noqa: BLE001
+        return False, "ERROR: %s" % e, {}
+    if "POWER_SENT" in (out or ""):
+        return True, "power action sent: %s" % act, {"action": act,
+                                                     "command": cmd}
+    # 有些情況 PowerShell 沒輸出 → 不代表沒送到，再用 cmd.exe 直呼確認
+    try:
+        raw = atexec('cmd.exe /c %s' % cmd, timeout=60)
+    except Exception as e:  # noqa: BLE001
+        return False, "ERROR: %s" % e, {}
+    if raw and not raw.startswith("ERROR"):
+        return True, "power action sent: %s" % act, {"action": act,
+                                                     "command": cmd,
+                                                     "output": raw[:500]}
+    return False, (raw or "no response")[:500], {"action": act}
+
+
 def status():
     out = atexec('cmd.exe /c "query session"')
     procs = atexec('cmd.exe /c "tasklist /fo CSV | findstr /i CalculatorApp"')
@@ -3096,6 +3157,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send(200 if ok else 500,
                            json.dumps({"ok": ok, "message": msg,
                                        "paused": want_pause},
+                                      ensure_ascii=False),
+                           "application/json")
+            elif path == "/power":
+                # ★ 遠端電源指令（關機／重啟／睡眠／取消…）
+                #   action=shutdown|reboot|off|sleep|hibernate|logoff|cancel
+                #   delay= 倒數秒數（預設 60 → 誤按還能取消）
+                act = (q.get("action", ["shutdown"])[0] or "shutdown").strip()
+                raw_delay = q.get("delay", ["60"])[0]
+                try:
+                    delay = int(raw_delay)
+                except ValueError:
+                    delay = 60
+                ok, msg, info = power_action(act, delay=delay)
+                self._send(200 if ok else 500,
+                           json.dumps({"ok": ok, "message": msg, **info},
                                       ensure_ascii=False),
                            "application/json")
             elif path == "/wake":
