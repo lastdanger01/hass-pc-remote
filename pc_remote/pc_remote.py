@@ -2645,6 +2645,36 @@ def _ha_ws_call(command, **kwargs):
             pass
 
 
+def _lan_ha_base():
+    """回傳遠端 Windows 連得到的 HA 位址（例：http://192.168.31.100:8123）。
+
+    ★ 為什麼不能直接用 http://homeassistant:8123：
+      那是「容器之間」用的名稱，遠端 Windows 解析不到。
+    ★ 優先序：
+      1. PC_HA_BASE（使用者明確設定）→ 最可靠
+      2. 本機的「區網 IP」（排除 172.30.x 這類 docker 內部網段）
+      3. 換到 token 的那個 endpoint（可能是 homeassistant:8123，不理想但可用）
+    """
+    explicit = (HA_BASE or "").strip()
+    if explicit:
+        # 可能是逗號分隔多個 → 取第一個
+        first = explicit.split(",")[0].strip().rstrip("/")
+        if first:
+            return first
+    # 本機區網 IP
+    for ip in _local_ips():
+        # 排除 docker / 內部網段（172.16-31.x 是 docker 預設 bridge）
+        if ip.startswith("172.1") or ip.startswith("172.2") or ip.startswith("172.3"):
+            continue
+        if ip.startswith("10.") or ip.startswith("192.168."):
+            return "http://%s:8123" % ip
+    # 退而求其次
+    ep = (_HA_TOKEN_CACHE.get("endpoint") or "").rstrip("/")
+    if ep:
+        return ep
+    return "http://homeassistant:8123"
+
+
 def resolve_ha_media(media_id):
     """把 media-source:// ID 解析成可公開 GET 的 URL。
 
@@ -2665,10 +2695,38 @@ def resolve_ha_media(media_id):
         return False, (data or {}).get("message") or "no url"
     if path.startswith("http"):
         return True, path
-    return True, HA_BASE.rstrip("/") + path
+    # ★★★ 關鍵修正（實測 .42，2026-12-15）★★★
+    #   HA 的 resolve_media 只回「相對路徑」（例：/api/tts_proxy/xxx.mp3），
+    #   必須自己補上主機 → 這裡絕對不能用空的 HA_BASE。
+    #   ★ 為什麼 HA_BASE 會是空的：
+    #     add-on 選項 ha_base_url 預設是空字串，而且 Supervisor 未必持久化
+    #     設定值 → 容器裡 PC_HA_BASE="" 是常態。
+    #   ★ 正確做法：用「實際換到 access token 的那個端點」
+    #     (_HA_TOKEN_CACHE["endpoint"]) —— 那一定是對的 HA 位址，
+    #     因為 token 只有端點正確時才換得到。
+    #   ★ 沒換到 token 時（endpoint 為 None）→ 退回 HA_BASE / 猜測值。
+    # ★★★ 音檔 URL 的主機必須是「遠端 Windows 連得到」的位址 ★★★
+    #   HA 的 resolve_media 只回相對路徑（例：/media/local/xxx.mp3?authSig=...），
+    #   主機要自己補。
+    #   ★ 踩坑（實測 .42，2026-12-15）：
+    #     補上 http://homeassistant:8123 → WS 端完全正常（容器間可連），
+    #     但遠端 Windows 連不到那個名稱 → 音檔下載失敗 → 播放 2.6 秒就 ENDED，
+    #     使用者只會覺得「播不到」。
+    #   ★ 簽章 authSig 只涵蓋「路徑」→ 換主機不影響驗簽 → 可以放心用區網 IP。
+    base = _lan_ha_base()
+    return True, base + path
 
 
-def broadcast_tts(text, engine="tts.edge_tts", volume=None):
+# ★ 台灣國語（TTS）預設聲音
+#   HA 的 edge_tts 整合（config/custom_components/edge_tts）支援台灣國語：
+#     zh-TW-HsiaoChenNeural（女聲）、zh-TW-HsiaoYuNeural（女聲）、zh-TW-YunJheNeural（男聲）
+#   ★ 為什麼在 daemon 端指定 voice：
+#     media-source://tts/<engine>?message=..&language=<voice> 會直接帶進 TTS 的 options，
+#     不需要改 HA 的設定檔、不需要重啟 HA → 使用者想換聲音隨時可換。
+DEFAULT_TTS_VOICE = os.environ.get("PC_TTS_VOICE", "zh-TW-HsiaoChenNeural")
+
+
+def broadcast_tts(text, engine="tts.edge_tts", volume=None, voice=None):
     """把一段文字用 HA 的 TTS 轉成音檔，在遠端喇叭廣播。
 
     回傳 (ok, message)。
@@ -2683,8 +2741,12 @@ def broadcast_tts(text, engine="tts.edge_tts", volume=None):
     text = (text or "").strip()
     if not text:
         return False, "empty text"
-    media_id = ("media-source://tts/%s?message=%s&cache=true"
-                % (engine, urllib.parse.quote(text)))
+    # ★ language=<voice> → 直接指定聲音（台灣國語）。
+    #   實測 HA 能正確解析：
+    #     media-source://tts/tts.edge_tts?message=測試&language=zh-TW-HsiaoChenNeural&cache=true
+    voice = voice or DEFAULT_TTS_VOICE
+    media_id = ("media-source://tts/%s?message=%s&language=%s&cache=true"
+                % (engine, urllib.parse.quote(text), urllib.parse.quote(voice)))
     ok, url = resolve_ha_media(media_id)
     if not ok:
         return False, "resolve failed: %s" % url
@@ -2908,6 +2970,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self._send(400, "missing text\n")
                     return
                 engine = q.get("engine", ["tts.edge_tts"])[0] or "tts.edge_tts"
+                # ★ voice（= edge_tts 的 language）→ 台灣國語預設
+                voice = (q.get("voice", [""])[0] or "").strip() or None
                 # ★ 同上：缺省 → None → 沿用拉桿音量
                 vol_raw = (q.get("volume", [""])[0] or "").strip()
                 vol = None
@@ -2918,7 +2982,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         vol = None
                     if vol is not None:
                         vol = max(0.0, min(1.0, vol))
-                ok, msg = broadcast_tts(text, engine=engine, volume=vol)
+                ok, msg = broadcast_tts(text, engine=engine, volume=vol,
+                                        voice=voice)
                 self._send(200 if ok else 500,
                            json.dumps({"ok": ok, "message": msg},
                                       ensure_ascii=False),
