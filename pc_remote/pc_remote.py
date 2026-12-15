@@ -1791,6 +1791,7 @@ try {
     [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($txt)))
   $i = 0
   $lastvol = [double]$volume
+  $isPaused = $false
   # ★ 狀態檔：讓 .42 端不用跑 session-0 WMI 枚舉就知道「還在不在播」。
   #   ★ 為什麼需要這個：
   #     舊做法 = .42 端用 atexec 在 session 0 跑 Get-CimInstance 數行程。
@@ -1800,7 +1801,10 @@ try {
   #     解法 = 播放器自己每 500ms 寫一次狀態檔（位置 + 剩餘秒數），
   #             .42 端直接讀檔 → 快且準。
   $statefile = '__STATEFILE__'
+  $pausefile = '__PAUSEFILE__'
   try { Set-Content -LiteralPath $statefile -Value ('PLAYING 0 ' + $durSec) -Encoding ascii -ErrorAction SilentlyContinue } catch {}
+  # ★ 暫停旗標：HA 端「暫停」按鈕寫這個檔，播放器看到就暫停、消失就繼續
+  try { Remove-Item -LiteralPath $pausefile -Force -ErrorAction SilentlyContinue } catch {}
   while ($i -lt 3600) {
     if (Test-Path $stopfile) {
       try { Set-Content -LiteralPath $statefile -Value 'STOPPED stopflag' -Encoding ascii -ErrorAction SilentlyContinue } catch {}
@@ -1827,12 +1831,35 @@ try {
         if ($v -ne $lastvol) { $mp.Volume = $v; $lastvol = $v }
       }
     } catch {}
+    # ★★ 暫停／繼續：讀暫停旗標 ★★
+    #   旗標存在 → 暫停；旗標被刪 → 繼續。
+    #   ★ 用 MediaPlayer.Pause()/Play()，不要用 Stop()（Stop 會丟掉播放位置）。
+    try {
+      $wantPause = Test-Path $pausefile
+      if ($wantPause -and (-not $isPaused)) {
+        $mp.Pause(); $isPaused = $true
+      } elseif ((-not $wantPause) -and $isPaused) {
+        $mp.Play(); $isPaused = $false
+      }
+    } catch {}
+    # ★ 暫停時也要更新狀態檔（否則 HA 端看到 position 一直前進）
+    if ($isPaused) {
+      try {
+        $rem2 = 0
+        if ($mp.NaturalDuration -and $mp.NaturalDuration.HasTimeSpan) {
+          $rem2 = $mp.NaturalDuration.TimeSpan.TotalSeconds - $mp.Position.TotalSeconds
+        }
+        Set-Content -LiteralPath $statefile -Value ('PAUSED ' + $mp.Position.TotalSeconds + ' ' + $rem2) -Encoding ascii -ErrorAction SilentlyContinue
+      } catch {}
+    }
     Start-Sleep -Milliseconds 500
     $i++
   }
   try { $mp.Stop(); $mp.Close() } catch {}
   # 删掉 stop flag（自己清的 → 零残留）
   try { Remove-Item -LiteralPath $stopfile -Force -ErrorAction SilentlyContinue } catch {}
+  # 删掉暫停旗標（避免下次播放一開頭就是暫停狀態）
+  try { Remove-Item -LiteralPath $pausefile -Force -ErrorAction SilentlyContinue } catch {}
   # ★ 删掉自己的 .ps1（keep_running=True 時 .70 端不會幫忙删）
   try { Remove-Item -LiteralPath '__SELFPATH__' -Force -ErrorAction SilentlyContinue } catch {}
   # ★ 狀態檔留著（保留 ENDED / STOPPED 的最終狀態）
@@ -1864,6 +1891,13 @@ STATE_FILE_NAME = "oc_player_state.txt"
 STATE_FILE = os.path.join(REMOTE_TEMP, STATE_FILE_NAME)
 # ★ 音量檔：播放中的播放器每 500ms 讀一次 → 可即時調音量不必重播
 VOL_FILE = os.path.join(REMOTE_TEMP, "oc_volume.txt")
+# ★ 暫停旗標檔：HA 端「暫停」按鈕建立它 → 播放器暫停；刪掉它 → 繼續播放。
+#   ★ 為什麼用檔案而不是行程訊號：
+#     遠端播放器在 console session 1、呼叫端在 .42 → 沒有共用的 IPC 管道；
+#     檔案是唯一跨主機、又不用常駐常駐腳本的做法（和音量檔、stop flag 同一套模式）。
+#   ★ 播放器結束時會自己刪掉 → 不會讓下次播放一開頭就停在暫停。
+PAUSE_FLAG_NAME = "oc_pause.flag"
+PAUSE_FLAG = os.path.join(REMOTE_TEMP, PAUSE_FLAG_NAME)
 
 # ★ 遠端播放程序追蹤：目前播放中的遠端 .ps1 路徑 ★
 _AUDIO_STATE = {"stopfile": None, "psfile": None, "title": None, "volume": 0.35}
@@ -2162,6 +2196,7 @@ def audio_play(url, volume=None, wait=25, title=None):
     ps = (PLAY_PS.replace("__URL__", url.replace("'", "''"))
           .replace("__VOLUME__", "" if volume is None else str(float(volume)))
           .replace("__STOPFILE__", STOP_FLAG)
+          .replace("__PAUSEFILE__", PAUSE_FLAG)
           .replace("__VOLFILE__", VOL_FILE)
           .replace("__SELFPATH__", remote_ps)
           .replace("__OUTFILE__", outfile)
@@ -2193,6 +2228,32 @@ def audio_play(url, volume=None, wait=25, title=None):
     _remote_kill_playback()
     del_remote(STOP_FLAG)
     return False, info.strip() or "no response", {"info": info}
+
+
+def audio_pause(paused=True):
+    """暫停／繼續遠端播放。
+
+    ★ 做法：寫／刪「暫停旗標檔」，播放器每 500ms 看一次。
+      - paused=True  → 建立旗標 → 播放器呼叫 MediaPlayer.Pause()
+      - paused=False → 刪掉旗標 → 播放器呼叫 MediaPlayer.Play()
+    ★ 為什麼不用行程訊號 / 遠端 API：
+      遠端播放器在 console session 1、呼叫端在 .42，
+      沒有共用的 IPC；檔案是唯一跨主機又不需常駐腳本的做法。
+    ★ 寫旗標用 write_remote_text（smb put 0.05 秒 / scp），
+      不走 atexec（3.5 秒）→ 按下去立刻有反應。
+    """
+    try:
+        if paused:
+            ok = write_remote_text(PAUSE_FLAG, "1")
+            return ok, ("paused" if ok else "pause failed")
+        # 繼續 → 刪掉旗標
+        try:
+            del_remote(PAUSE_FLAG)
+        except Exception:  # noqa: BLE001
+            pass
+        return True, "resumed"
+    except Exception as e:  # noqa: BLE001
+        return False, "ERROR: %s" % e
 
 
 def audio_stop(stopfile=None, quiet=False):
@@ -2272,23 +2333,47 @@ def audio_status():
         - 狀態檔由播放器本人每 500ms 更新 → 一定準、而且快。
     """
     state_raw = _read_remote_state_file()
+    paused = False
+    position = None
+    duration = None
     if state_raw:
-        head = state_raw.split()[0].upper() if state_raw.split() else ""
+        parts = state_raw.split()
+        head = parts[0].upper() if parts else ""
         if head == "PLAYING":
             playing = True
+        elif head == "PAUSED":
+            # ★ PAUSED：遠端播放器被暫停旗標停住
+            #   → playing 仍算 True（音訊沒停，只是暫停）
+            #   → 否則 HA 端會顯示 idle，暫停鍵變成「播放」
+            playing = True
+            paused = True
         elif head in ("ENDED", "STOPPED", "FAIL"):
             playing = False
             _AUDIO_STATE["stopfile"] = None
             _AUDIO_STATE["title"] = None
         else:
             playing = bool(_AUDIO_STATE.get("stopfile"))
+        # ★ 解析 position / duration（狀態檔格式：<STATE> <pos> <remain>）
+        #   duration = pos + remain
+        if len(parts) >= 3:
+            try:
+                position = float(parts[1])
+                remain = float(parts[2])
+                duration = position + remain
+            except ValueError:
+                position = None
+                duration = None
     else:
         # 讀不到狀態檔（沒在播、或遠端暫時連不上）
         playing = bool(_AUDIO_STATE.get("stopfile"))
     return {
         "playing": playing,
+        "paused": paused,
         "title": _AUDIO_STATE.get("title") if playing else None,
-        "position": state_raw,
+        "position": position,
+        "duration": duration,
+        # ★ 保留原始字串（相容舊用法）
+        "position_raw": state_raw,
     }
 
 
@@ -2932,6 +3017,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 ok, msg = audio_stop(q.get("stopfile", [""])[0] or None)
                 self._send(200 if ok else 400,
                            json.dumps({"ok": ok, "message": msg},
+                                      ensure_ascii=False),
+                           "application/json")
+            elif path == "/audio/pause":
+                # ★ 暫停／繼續：?paused=0 為繼續
+                raw = q.get("paused", ["1"])[0].strip().lower()
+                want_pause = raw not in ("0", "false", "off", "no")
+                ok, msg = audio_pause(want_pause)
+                self._send(200 if ok else 500,
+                           json.dumps({"ok": ok, "message": msg,
+                                       "paused": want_pause},
                                       ensure_ascii=False),
                            "application/json")
             elif path == "/audio/volume":

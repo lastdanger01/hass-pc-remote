@@ -253,6 +253,31 @@ class PcRemoteCoordinator(DataUpdateCoordinator):
             _LOGGER.error("設定遠端音量失敗: %s", err)
             return False
 
+    async def async_audio_pause(self, paused: bool = True) -> bool:
+        """暫停／繼續遠端播放。
+
+        ★ 真正送到遠端 → 遠端播放器真的暫停（舊版只改 HA 顯示）。
+        """
+        try:
+            data = await self._async_fetch_json(
+                "/audio/pause", paused="1" if paused else "0")
+            return bool(data.get("ok"))
+        except UpdateFailed as err:
+            _LOGGER.error("暫停遠端播音失敗: %s", err)
+            return False
+
+    async def async_audio_status(self) -> dict | None:
+        """讀遠端播放狀態（position / duration / paused）。
+
+        ★ 用於畫進度條。
+        ★ 不丟例外：讀不到就回 None（呼叫端自己處理）。
+        """
+        try:
+            return await self._async_fetch_json("/audio/status")
+        except UpdateFailed as err:
+            _LOGGER.debug("讀遠端播放狀態失敗: %s", err)
+            return None
+
     async def async_close_chrome_tab(self, title: str,
                                      mode: str = "contains",
                                      index: int | None = None

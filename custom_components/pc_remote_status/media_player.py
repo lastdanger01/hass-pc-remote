@@ -74,6 +74,12 @@ class PcSpeakerMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
         self._state = MediaPlayerState.IDLE
         self._media_title: str | None = None
         self._media_url: str | None = None
+        # ★ 播放進度（進度條用）
+        #   來源 = 遠端播放器自己寫的狀態檔（PLAYING <pos> <remain>）
+        #   → 遠端算 position/duration → HA 只負責顯示
+        self._position: int | None = None
+        self._duration: int | None = None
+        self._paused = False
 
     # ---------- 狀態 ----------
 
@@ -107,6 +113,21 @@ class PcSpeakerMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
         """目前曲目 ID。"""
         return self._media_url
 
+    @property
+    def media_position(self) -> int | None:
+        """目前播放位置（秒）→ HA 卡片畫進度條。
+
+        ★ 必須回整數秒（HA 的屬性型別是 int）。
+          回 None = 不知道長度 → HA 的 media-player 卡片就不會畫進度條。
+        """
+        return self._position
+
+    @property
+    def media_duration(self) -> int | None:
+        """總長度（秒）→ HA 卡片畫進度條的總長。"""
+        return self._duration
+
+
     # ---------- 控制 ----------
 
     async def async_play_media(self, media_type: str, media_id: str,
@@ -125,9 +146,36 @@ class PcSpeakerMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
             self._state = MediaPlayerState.PLAYING
             self._media_title = media_id.rsplit("/", 1)[-1]
             self._media_url = media_id
+            self._paused = False
+            # ★ 立刻抓一次遠端狀態 → 進度條馬上有總長度與位置
+            await self._async_refresh_progress()
         else:
             self._state = MediaPlayerState.IDLE
             self._media_title = None
+            self._position = None
+            self._duration = None
+        self.async_write_ha_state()
+
+    async def _async_refresh_progress(self) -> None:
+        """從遠端播放器狀態檔更新 position / duration / paused。
+
+        ★ 狀態檔格式（播放器自己寫，每 500ms 一次）：
+          PLAYING <pos_sec> <remain_sec>
+          PAUSED <pos_sec> <remain_sec>
+          ENDED / STOPPED / FAIL
+        """
+        data = await self.coordinator.async_audio_status()
+        if not data:
+            return
+        pos = data.get("position")
+        dur = data.get("duration")
+        if pos is not None:
+            self._position = int(pos)
+        if dur is not None:
+            self._duration = int(dur)
+        self._paused = bool(data.get("paused"))
+        if self._paused:
+            self._state = MediaPlayerState.PAUSED
 
     async def _async_resolve_url(self, media_id: str) -> str | None:
         """把 media-source:// ID 換成遠端可 GET 的 HTTP URL。
@@ -198,18 +246,35 @@ class PcSpeakerMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
         return base.rstrip("/") + signed
 
     async def async_media_pause(self) -> None:
-        """暫停。"""
-        self._state = MediaPlayerState.PAUSED
+        """暫停遠端播放。
+
+        ★ 舊版只改 HA 端的 _state → 遠端播放器完全不知道
+          → 按「暫停」後聲音繼續出來，但卡片顯示已暫停（完全相反的效果）。
+          → 現在真的送到 daemon（寫暫停旗標）→ 遠端播放器暫停。
+        """
+        ok = await self.coordinator.async_audio_pause(True)
+        if ok:
+            self._state = MediaPlayerState.PAUSED
+            self._paused = True
+        self.async_write_ha_state()
 
     async def async_media_play(self) -> None:
-        """繼續播放。"""
-        self._state = MediaPlayerState.PLAYING
+        """繼續播放（取消暫停）。"""
+        ok = await self.coordinator.async_audio_pause(False)
+        if ok:
+            self._state = MediaPlayerState.PLAYING
+            self._paused = False
+        self.async_write_ha_state()
 
     async def async_stop(self) -> None:
         """停止播放。"""
         await self.coordinator.async_audio_stop()
         self._state = MediaPlayerState.IDLE
         self._media_title = None
+        self._position = None
+        self._duration = None
+        self._paused = False
+        self.async_write_ha_state()
 
     async def async_set_volume_level(self, volume: float) -> None:
         """設定音量。
