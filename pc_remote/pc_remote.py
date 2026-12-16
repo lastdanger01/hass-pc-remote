@@ -34,6 +34,7 @@ import hashlib
 import http.server
 import json
 import os
+import re
 import socket
 import socketserver
 import subprocess
@@ -2957,6 +2958,63 @@ POWER_ACTIONS = {
 }
 
 
+def _count_power_events():
+    """回傳最近 3 分鐘內「有程序發起關機/重啟」(ID=1074) 的事件數量。
+
+    ★ 用 wevtutil，不要用 Get-WinEvent -FilterHashtable：
+      實測（2026-12-16）在 daemon 的 run_ps 環境裡，
+      Get-WinEvent -FilterHashtable @{LogName='System'; Id=1074}
+      會回「找不到指定的記錄」（ERROR_RECORD_NOT_FOUND）→ 誤判成失敗，
+      但 wevtutil qe 讀得到（事件明明存在）。
+      → wevtutil 是原生工具，不依賴 PowerShell 的事件記錄 provider。
+    """
+    ps = (
+        "$ErrorActionPreference='SilentlyContinue';"
+        "$n = (wevtutil qe System "
+        "/q:\"*[System[(EventID=1074)]][System[TimeCreated[timediff(@SystemTime) <= 180000]]]\" "
+        "/f:text 2>$null | Select-String -Pattern 'Event ID: 1074').Count;"
+        "Write-Output ('CNT=' + $n)"
+    )
+    try:
+        out = run_ps(ps, timeout=45)
+    except Exception as e:  # noqa: BLE001
+        return -1
+    out = (out or "").strip()
+    m = re.search(r"CNT=(\d+)", out)
+    if m:
+        return int(m.group(1))
+    return -1
+
+
+def _verify_power_action(action="shutdown", before_count=None):
+    """用事件記錄確認關機／重啟指令真的生效。
+
+    回傳 (ok, detail)。
+
+    ★ 為什麼需要：
+      關機指令執行時遠端 session 會被中斷 → 拿不到 stdout。
+      → 唯一的可靠判準是系統事件記錄 ID=1074。
+    ★ 比對「執行前後的事件數量」：
+      只看「有沒有 1074」不夠 → 3 分鐘內若有舊事件會誤判成成功。
+      → 執行前先記下數量，執行後數量增加 → 確定是這次造成的。
+    ★ 只讀事件記錄，不改任何狀態。
+    """
+    if action not in ("shutdown", "reboot", "off", "logoff", "hibernate"):
+        # sleep / logoff / cancel 沒有 1074 事件 → 不做事件驗證
+        return True, "action does not emit event 1074 (skipped verify)"
+    # ★ 必須重試：事件記錄有寫入延遲
+    #   實測（2026-12-16）：shutdown.exe 明明排定成功、事件 1074 也存在，
+    #   但「下指令完立刻查」會查不到 → 誤判成失敗（端點回 500）。
+    last = ""
+    for _attempt in range(4):
+        cnt = _count_power_events()
+        last = "count=%s (before=%s)" % (cnt, before_count)
+        if before_count is not None and cnt > before_count:
+            return True, "EV1074_OK " + last
+        time.sleep(3)
+    return False, "EV1074_NONE " + last
+
+
 def power_action(action="shutdown", delay=60):
     """對遠端 Windows 下達電源指令。
 
@@ -2977,26 +3035,47 @@ def power_action(action="shutdown", delay=60):
         except (TypeError, ValueError):
             d = 60
         cmd += " /t %d" % d
-    ps = ("$ErrorActionPreference='SilentlyContinue';"
-          "Start-Process -FilePath 'cmd.exe' -ArgumentList '/c %s' "
-          "-WindowStyle Hidden; 'POWER_SENT'" % cmd)
-    try:
-        out = run_ps(ps, timeout=60)
-    except Exception as e:  # noqa: BLE001
-        return False, "ERROR: %s" % e, {}
-    if "POWER_SENT" in (out or ""):
-        return True, "power action sent: %s" % act, {"action": act,
-                                                     "command": cmd}
-    # 有些情況 PowerShell 沒輸出 → 不代表沒送到，再用 cmd.exe 直呼確認
+    # ★★ 關機／重啟要附上原因註解 ★★
+    #   事件記錄 ID=1074 會記下這段文字 → 事後看得出是誰發動的。
+    if act in ("shutdown", "reboot", "off"):
+        cmd += ' /c "OpenClaw remote control"'
+    # ★★★★★ 為什麼「直接執行」而不是包在 Start-Process 裡 ★★★★★
+    #   ★★ 這是關機按鈕一直沒反應的真正原因（實測 2026-12-16）★★
+    #   舊寫法：
+    #       Start-Process cmd.exe -ArgumentList '/c shutdown.exe /s /t 60'
+    #   → PowerShell 執行完立刻結束 → SSH session 關閉
+    #     → Windows OpenSSH 用 job object 把「整個 process tree」砍掉
+    #     → cmd.exe 還沒跑到 shutdown.exe 就被殺
+    #     → 端點回 200「ok」，但電腦完全沒反應。
+    #   ★ 證據：
+    #     手動測試時（PowerShell 後面還有其他指令，session 活得夠久）
+    #     → 排定成功；
+    #     改成直接執行 → 事件記錄 ID=1074 正確出現
+    #     「The process C:\WINDOWS\system32\shutdown.exe ... on behalf of
+    #      DESKTOP-6CPRDS7\lastd」
+    #   → 直接執行時，shutdown.exe 在 session 死掉前就完成系統狀態登記。
+    #
+    #   ★ 副作用（可接受）：
+    #     關機指令執行後，這個遠端 session 會被中斷（電腦在倒數中仍會斷）
+    #     → atexec / ssh 拿不到輸出 → 回傳空字串是正常的。
+    #     → 所以「有沒有成功」不能靠 stdout，要靠「查事件記錄 ID=1074」。
+    # ★ 執行前先記下 1074 事件數量 → 執行後比對「有沒有增加」
+    before = _count_power_events() if act in (
+        "shutdown", "reboot", "off", "logoff", "hibernate") else None
     try:
         raw = atexec('cmd.exe /c %s' % cmd, timeout=60)
     except Exception as e:  # noqa: BLE001
         return False, "ERROR: %s" % e, {}
-    if raw and not raw.startswith("ERROR"):
-        return True, "power action sent: %s" % act, {"action": act,
-                                                     "command": cmd,
-                                                     "output": raw[:500]}
-    return False, (raw or "no response")[:500], {"action": act}
+    # ★ 驗證：事件記錄 ID=1074 = 「有程序發起了關機／重啟」
+    #   這是唯一可靠的成功判準（stdout 會是空的）。
+    ok, detail = _verify_power_action(act, before_count=before)
+    info = {"action": act, "command": cmd}
+    if detail:
+        info["detail"] = detail
+    if ok:
+        return True, "power action confirmed: %s" % act, info
+    # 沒驗證到 → 不要假裝成功
+    return False, (raw or "no confirmation from event log"), info
 
 
 def status():
