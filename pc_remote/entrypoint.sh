@@ -55,6 +55,40 @@ else
     echo "[pc-remote] 警告：未設定 ha_refresh_token → /audio/play 與廣播會失敗"
 fi
 
+# ★ 學業提醒（study guard）的選項 → 環境變數
+#   ★ 預設 off → 不填就完全不啟用，不會有任何發聲行為。
+#   ★ 每台 PC 分開設（pc1_ / pc2_）→ 兩台電腦的規則可以不同。
+read_study_opt() {
+    # read_study_opt <prefix> <key> [default]
+    prefix="$1"; key="$2"; default="${3:-}"
+    read_opt "${prefix}${key}" "$default"
+}
+
+STUDY_GUARD_OPT="off"
+STUDY_GUARD_INTERVAL_OPT="120"
+STUDY_GUARD_COOLDOWN_OPT="1800"
+STUDY_GUARD_QUIET_START_OPT="23"
+STUDY_GUARD_QUIET_END_OPT="7"
+STUDY_GUARD_MESSAGE_OPT=""
+STUDY_GUARD_VOLUME_OPT=""
+STUDY_GUARD_EXTRA_STUDY_OPT=""
+STUDY_GUARD_EXTRA_NON_STUDY_OPT=""
+
+# ★ 每台 PC 的 study guard 選項分別讀出（pc1_ / pc2_ 前綴）。
+load_study_opts() {
+    # load_study_opts <prefix>
+    prefix="$1"
+    STUDY_GUARD_OPT="$(read_opt "${prefix}study_guard" 'off')"
+    STUDY_GUARD_INTERVAL_OPT="$(read_opt "${prefix}study_guard_interval" '120')"
+    STUDY_GUARD_COOLDOWN_OPT="$(read_opt "${prefix}study_guard_cooldown" '1800')"
+    STUDY_GUARD_QUIET_START_OPT="$(read_opt "${prefix}study_guard_quiet_start" '23')"
+    STUDY_GUARD_QUIET_END_OPT="$(read_opt "${prefix}study_guard_quiet_end" '7')"
+    STUDY_GUARD_MESSAGE_OPT="$(read_opt "${prefix}study_guard_message" '')"
+    STUDY_GUARD_VOLUME_OPT="$(read_opt "${prefix}study_guard_volume" '')"
+    STUDY_GUARD_EXTRA_STUDY_OPT="$(read_opt "${prefix}study_guard_extra_study" '')"
+    STUDY_GUARD_EXTRA_NON_STUDY_OPT="$(read_opt "${prefix}study_guard_extra_non_study" '')"
+}
+
 PIDS=""
 
 start_daemon() {
@@ -74,6 +108,9 @@ start_daemon() {
         remote_temp="C:\\Users\\${session_user}\\AppData\\Local\\Temp"
     fi
 
+    # ★ 這台 PC 的 study guard 選項 → 環境變數
+    load_study_opts "${name}_"
+
     echo "[pc-remote] 啟動 $name → :$port -> $ip ($transport)"
     PC_REMOTE_BIND=0.0.0.0 \
     PC_REMOTE_PORT="$port" \
@@ -88,6 +125,15 @@ start_daemon() {
     PC_HA_BASE="$HA_BASE" \
     PC_HA_TOKEN_FILE=/app/ha_token.json \
     PC_SCREENSHOT_OFF_FILE="/data/pc_screenshot_off_${name}" \
+    PC_STUDY_GUARD="$STUDY_GUARD_OPT" \
+    PC_STUDY_GUARD_INTERVAL="$STUDY_GUARD_INTERVAL_OPT" \
+    PC_STUDY_GUARD_COOLDOWN="$STUDY_GUARD_COOLDOWN_OPT" \
+    PC_STUDY_GUARD_QUIET_START="$STUDY_GUARD_QUIET_START_OPT" \
+    PC_STUDY_GUARD_QUIET_END="$STUDY_GUARD_QUIET_END_OPT" \
+    PC_STUDY_GUARD_MESSAGE="$STUDY_GUARD_MESSAGE_OPT" \
+    PC_STUDY_GUARD_VOLUME="$STUDY_GUARD_VOLUME_OPT" \
+    PC_STUDY_GUARD_EXTRA_STUDY="$STUDY_GUARD_EXTRA_STUDY_OPT" \
+    PC_STUDY_GUARD_EXTRA_NON_STUDY="$STUDY_GUARD_EXTRA_NON_STUDY_OPT" \
     python3 /app/pc_remote.py &
     return 0
 }

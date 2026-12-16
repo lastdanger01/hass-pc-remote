@@ -56,6 +56,34 @@ options:
   #     那個內部 hostname 會讓 /auth/token 回 400 Bad Request（client_id 不被接受）。
   ha_base_url: ""
   ha_refresh_token: ""
+  # ── 學業提醒（study guard）─────────────────────────────
+  # ★ 當 Chrome 目前分頁「不是學業相關」時 → 用這台電腦的喇叭說一句話。
+  # ★ 預設 off → 不啟用時完全沒有任何行為（不發聲、不影響）。
+  # ★ 每台 PC 分開設（pc1_ / pc2_）→ 兩台電腦的規則可以不同。
+  pc1_study_guard: "off"
+  # 每隔幾秒檢查一次（預設 120）。太小會讓遠端 Windows 被不停拉起來。
+  pc1_study_guard_interval: "120"
+  # 兩次提醒至少隔幾秒（預設 1800 = 30 分鐘）。
+  pc1_study_guard_cooldown: "1800"
+  # 安靜時段（台北時間）→ 這段時間絕不發聲。
+  pc1_study_guard_quiet_start: "23"
+  pc1_study_guard_quiet_end: "7"
+  # 要說的話（留空 = 預設「請好好看書，不要再看」）。
+  pc1_study_guard_message: ""
+  # 音量：留空 = 不覆寫，使用者自己的音量拉桿值。
+  pc1_study_guard_volume: ""
+  # 額外的學業關鍵字 / 非學業關鍵字（逗號分隔）→ 自己擴充規則。
+  pc1_study_guard_extra_study: ""
+  pc1_study_guard_extra_non_study: ""
+  pc2_study_guard: "off"
+  pc2_study_guard_interval: "120"
+  pc2_study_guard_cooldown: "1800"
+  pc2_study_guard_quiet_start: "23"
+  pc2_study_guard_quiet_end: "7"
+  pc2_study_guard_message: ""
+  pc2_study_guard_volume: ""
+  pc2_study_guard_extra_study: ""
+  pc2_study_guard_extra_non_study: ""
 # ★ 需要用到 Home Assistant API（音訊播放時呼叫 HA 的 TTS 取得音檔網址）
 homeassistant_api: true
 schema:
@@ -75,3 +103,21 @@ schema:
   pc2_mac: str
   ha_base_url: str
   ha_refresh_token: password
+  pc1_study_guard: str
+  pc1_study_guard_interval: str
+  pc1_study_guard_cooldown: str
+  pc1_study_guard_quiet_start: str
+  pc1_study_guard_quiet_end: str
+  pc1_study_guard_message: str
+  pc1_study_guard_volume: str
+  pc1_study_guard_extra_study: str
+  pc1_study_guard_extra_non_study: str
+  pc2_study_guard: str
+  pc2_study_guard_interval: str
+  pc2_study_guard_cooldown: str
+  pc2_study_guard_quiet_start: str
+  pc2_study_guard_quiet_end: str
+  pc2_study_guard_message: str
+  pc2_study_guard_volume: str
+  pc2_study_guard_extra_study: str
+  pc2_study_guard_extra_non_study: str

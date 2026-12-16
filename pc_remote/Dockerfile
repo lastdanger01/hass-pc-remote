@@ -28,6 +28,8 @@ COPY ps_annotated_shot.ps1 /app/ps_annotated_shot.ps1
 COPY ps_window_info.ps1 /app/ps_window_info.ps1
 # ★ 關閉指定分頁用的腳本（/chrome/tab/close）
 COPY ps_close_tab.ps1 /app/ps_close_tab.ps1
+# ★ 學業提醒的分類模組（/study/* 端點）
+COPY study_guard.py /app/study_guard.py
 
 WORKDIR /app
 

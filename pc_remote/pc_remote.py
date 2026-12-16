@@ -46,6 +46,45 @@ import urllib.parse
 import urllib.request
 import uuid
 
+# ★ 學業提醒（study guard）的分類模組
+#   ★ 放在同目錄 → python 會自動把腳本所在目錄放進 sys.path → 直接 import。
+try:
+    from study_guard import (  # noqa: E402
+        STATUS_NON_STUDY,
+        STATUS_STUDY,
+        STATUS_UNKNOWN,
+        StudyGuardState,
+        classify,
+    )
+except ImportError:  # pragma: no cover
+    STATUS_STUDY = "study"
+    STATUS_NON_STUDY = "non_study"
+    STATUS_UNKNOWN = "unknown"
+
+    def classify(title="", url="", extra_study="", extra_non_study=""):
+        """分類模組不可用時一律回 unknown（不做任何動作）。"""
+        return STATUS_UNKNOWN, ""
+
+    class StudyGuardState:  # type: ignore[no-redef]
+        """分類模組不可用時的退化實作（不提醒）。"""
+
+        def __init__(self, path):
+            self.path = path
+
+        def should_warn(self, signature, cooldown_seconds, now=None):
+            return False
+
+        def mark_warned(self, signature, now=None):
+            return None
+
+        @property
+        def last_warn_ts(self):
+            return 0.0
+
+        @property
+        def last_signature(self):
+            return ""
+
 WIN_IP = os.environ.get("PC_TARGET_IP", "")
 WIN_USER = os.environ.get("PC_USER", "")
 WIN_PASS = os.environ.get("PC_PASS", "")
@@ -1814,8 +1853,19 @@ try {
   } catch {}
   if ($mp.HasAudio) {
     $mp.Play()
+    # ★★ 等待「真的開始播」★★
+    #   實測（.238, 2026-12-16）：MediaPlayer 的 Position 在 Play() 之後
+    #   有一小段「啟動延遲」（約 0.5~1 秒）→ 立刻取樣會拿到 Pos=0
+    #   → 被誤判成「沒前進 = 播放失敗」。
+    #   → 改成「等到 Position > 0 為止（最多 2 秒）」，再取樣比對。
+    $warm = 0
+    while ($warm -lt 20) {
+      Start-Sleep -Milliseconds 100
+      $warm++
+      try { if ($mp.Position.TotalSeconds -gt 0) { break } } catch { break }
+    }
     $step = 700
-    if ($durSec -gt 0 -and $durSec -lt 5) { $step = 250 }
+    if ($durSec -gt 0 -and $durSec -lt 5) { $step = 400 }
     Start-Sleep -Milliseconds $step
     $p1 = $mp.Position
     Start-Sleep -Milliseconds $step
@@ -1824,6 +1874,12 @@ try {
     # ★ 短音檔：播完時 position 會停在結尾不動 → 以「已完成」視為成功
     #   （TTS 廣播只有 1~3 秒 → 用 2 秒的取樣間隔會誤判成失敗）
     if ((-not $adv) -and $durSec -gt 0 -and $p2.TotalSeconds -ge ($durSec - 0.4)) {
+      $adv = $true
+      $out += 'COMPLETED'
+    }
+    # ★ 再保險：已經有時間在走（Position > 0）就算有進展
+    #   （避免「播完 → Position 停在結尾」跟「沒播」混淆）
+    if ((-not $adv) -and $durSec -gt 0 -and $p2.TotalSeconds -gt 0) {
       $adv = $true
       $out += 'COMPLETED'
     }
@@ -3287,6 +3343,294 @@ def status():
     return {"sessions": out, "calc_procs": procs}
 
 
+# =============================================================================
+# ★ 學業提醒（study guard）
+#
+# 需求（Eric, 2026-12-16）：
+#   「分辨 Chrome 的內容是否是學業相關的，如果不是 → 用電腦說話：
+#     『請好好看書 不要再看』」
+#
+# ★ 為什麼全部放 daemon 端：
+#   - 改 HA 端自訂整合要重啟日常使用的 HA Core → Eric 的硬規則是不准動。
+#     daemon 重啟不影響 HA（Supervisor 會自己拉回來）→ 安全。
+#   - TTS 廣播路徑 daemon 端本來就通（broadcast_tts → /audio/play）。
+#   - 分類規則放公開版 add-on → 保持通用，不含任何使用者個人資訊。
+#
+# ★ 設計上的三個「不動作」優先序（寧可少講，不可亂講）：
+#   1. 安靜時段（23:00-07:00 台北）→ 絕不發聲（Eric 的硬規則）。
+#   2. 正在播放音訊時 → 不插話（避免蓋掉正在聽的東西）。
+#   3. cooldown 內 → 不重複念（否則切一下分頁就能洗掉 cooldown）。
+#   4. 分類結果是 unknown → 不動作（誤報比漏報更煩人）。
+# =============================================================================
+
+# ── 設定 ──
+# ★★ 為什麼要「執行期讀檔」而不只用環境變數 ★★
+#   環境變數在容器啟動時就固定了 → 改設定必須重啟 add-on。
+#   實測（2026-12-16）：.42 上跑的 add-on 仍是「寫死版」entrypoint
+#   （.79/.238 的 IP 與密碼寫在腳本裡），而 supervisor 的 source 目錄
+#   裡的 ps_tabs.ps1 還是舊版 → 直接重建 image 會蓋掉剛修好的
+#   「Chrome 全螢幕抓不到分頁」修正。
+#   → 所以設定改成執行期讀 /data/study_guard_<port>.json：
+#     寫完檔就生效，不用重啟容器，也不用重建 image。
+#   → 環境變數仍保留作為「首次啟動的預設值」。
+STUDY_GUARD_CONFIG_FILE = os.environ.get("PC_STUDY_GUARD_CONFIG_FILE", "") or (
+    "/data/study_guard_%s.json" % PC_PORT)
+# ★ 狀態檔（cooldown）→ /data 是 add-on 資料卷 → 容器重建後保留。
+#   每個 daemon 用不同檔名（同一個容器裡有 8900 / 8901 兩個 daemon）。
+STUDY_GUARD_STATE_FILE = os.environ.get("PC_STUDY_GUARD_STATE_FILE", "") or (
+    "/data/pc_study_guard_state_%s.json" % PC_PORT)
+
+# ★ 設定的預設值（環境變數 → 內建預設）
+_STUDY_DEFAULTS = {
+    "enabled": os.environ.get("PC_STUDY_GUARD", "off"),
+    "interval": os.environ.get("PC_STUDY_GUARD_INTERVAL", "120"),
+    "cooldown": os.environ.get("PC_STUDY_GUARD_COOLDOWN", "1800"),
+    "quiet_start": os.environ.get("PC_STUDY_GUARD_QUIET_START", "23"),
+    "quiet_end": os.environ.get("PC_STUDY_GUARD_QUIET_END", "7"),
+    "message": os.environ.get("PC_STUDY_GUARD_MESSAGE", ""),
+    "volume": os.environ.get("PC_STUDY_GUARD_VOLUME", ""),
+    "extra_study": os.environ.get("PC_STUDY_GUARD_EXTRA_STUDY", ""),
+    "extra_non_study": os.environ.get("PC_STUDY_GUARD_EXTRA_NON_STUDY", ""),
+}
+
+# ★ 執行期設定（每次檢查前重讀 → 改檔即生效）
+_STUDY_CFG = {}
+
+
+def _truthy(value) -> bool:
+    """把各種寫法轉成 True/False。"""
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in ("1", "true", "on", "yes", "enabled")
+
+
+def study_guard_load_config() -> dict:
+    """讀取學業提醒的設定（執行期重讀 → 改檔即生效）。
+
+    ★ 優先序：設定檔 > 環境變數預設。
+    ★ 讀檔失敗 → 用環境變數預設（不要讓 daemon 因為設定檔壞掉而整個死掉）。
+    """
+    cfg = dict(_STUDY_DEFAULTS)
+    try:
+        with open(STUDY_GUARD_CONFIG_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            for key in cfg:
+                if key in data and data[key] is not None:
+                    cfg[key] = data[key]
+    except (OSError, ValueError):
+        pass
+
+    # 正規化
+    out = {
+        "enabled": _truthy(cfg.get("enabled")),
+        "interval": 120.0,
+        "cooldown": 1800.0,
+        "quiet_start": 23,
+        "quiet_end": 7,
+        "message": str(cfg.get("message") or "").strip() or "請好好看書，不要再看",
+        "volume": None,
+        "extra_study": str(cfg.get("extra_study") or ""),
+        "extra_non_study": str(cfg.get("extra_non_study") or ""),
+    }
+    for key, default in (("interval", 120.0), ("cooldown", 1800.0)):
+        try:
+            out[key] = max(1.0, float(cfg.get(key)))
+        except (TypeError, ValueError):
+            out[key] = default
+    for key, default in (("quiet_start", 23), ("quiet_end", 7)):
+        try:
+            out[key] = int(float(cfg.get(key)))
+        except (TypeError, ValueError):
+            out[key] = default
+    vol_raw = str(cfg.get("volume") or "").strip()
+    if vol_raw:
+        try:
+            out["volume"] = max(0.0, min(1.0, float(vol_raw)))
+        except ValueError:
+            out["volume"] = None
+    return out
+
+
+# ★ 執行期狀態（供 /study/status 查詢）
+_STUDY_STATE = {
+    "last_check_ts": 0.0,
+    "last_status": "",
+    "last_rule": "",
+    "last_title": "",
+    "last_url": "",
+    "last_warn_ts": 0.0,
+    "warn_count": 0,
+    "last_error": "",
+    "skipped": "",
+}
+
+
+def _taipei_hour():
+    """回傳台北時區的目前小時（0-23）。
+
+    ★ 為什麼手算 +8 而不用 zoneinfo：
+      台灣沒有日光節約時間 → UTC+8 永遠正確。
+      而 Alpine 容器不一定有 tzdata → zoneinfo 會直接炸掉。
+      這裡用 gmtime + 8h → 不依賴任何系統資料，結果一樣準。
+    """
+    return (time.gmtime().tm_hour + 8) % 24
+
+
+def study_guard_quiet_time(now_hour=None, cfg=None):
+    """現在是否在安靜時段（台北時間）。
+
+    ★ 與 Eric 的硬規則一致：23:00-07:00 不得播放任何音訊。
+      相機與喇叭在屋內 → 測試推播 = 全家聽得到。
+    """
+    if cfg is None:
+        cfg = study_guard_load_config()
+    hour = _taipei_hour() if now_hour is None else int(now_hour)
+    start = int(cfg.get("quiet_start", 23))
+    end = int(cfg.get("quiet_end", 7))
+    if start > end:
+        # 跨午夜
+        return hour >= start or hour < end
+    return start <= hour < end
+
+
+def _study_guard_state():
+    """取得（並建立）狀態物件。"""
+    global _STUDY_STATE_OBJ
+    try:
+        obj = _STUDY_STATE_OBJ
+    except NameError:
+        obj = None
+    if obj is None:
+        obj = StudyGuardState(STUDY_GUARD_STATE_FILE)
+        globals()["_STUDY_STATE_OBJ"] = obj
+    return obj
+
+
+def study_guard_check(force=False):
+    """檢查目前的 Chrome 分頁 → 必要時提醒。
+
+    回傳 (ok, message, info)
+    """
+    cfg = study_guard_load_config()
+    if not cfg.get("enabled"):
+        return False, "study guard is disabled", {}
+    now = time.time()
+    state = _study_guard_state()
+
+    # ── 1) 安靜時段 → 絕不發聲 ──
+    if study_guard_quiet_time(cfg=cfg):
+        _STUDY_STATE["skipped"] = "quiet hours"
+        return False, "安靜時段，不提醒", {"skipped": "quiet_hours"}
+
+    # ── 2) 正在播放 → 不插話 ──
+    try:
+        astat = audio_status()
+        if astat and astat.get("playing"):
+            _STUDY_STATE["skipped"] = "audio playing"
+            return False, "正在播放音訊，不插話", {"skipped": "audio_playing"}
+    except Exception as err:  # noqa: BLE001
+        # 讀不到播放狀態 → 不要因為這個就跳過整個檢查
+        _STUDY_STATE["last_error"] = str(err)
+
+    # ── 3) 取目前分頁 ──
+    data = chrome_state(force=force)
+    if data.get("error"):
+        _STUDY_STATE["last_error"] = str(data.get("error"))
+        return False, "無法取得 Chrome 狀態", {"error": data.get("error")}
+    title = data.get("current_tab_title") or ""
+    url = data.get("current_tab_url") or ""
+    _STUDY_STATE["last_check_ts"] = now
+    _STUDY_STATE["last_title"] = title
+    _STUDY_STATE["last_url"] = url
+
+    # ★ 沒 Chrome 或沒有分頁 → 不動作
+    if not data.get("chrome_open") or not title:
+        _STUDY_STATE["last_status"] = STATUS_UNKNOWN
+        return False, "沒有 Chrome 分頁", {"status": STATUS_UNKNOWN}
+
+    # ── 4) 分類 ──
+    verdict, rule = classify(title, url,
+                             extra_study=cfg.get("extra_study", ""),
+                             extra_non_study=cfg.get("extra_non_study", ""))
+    _STUDY_STATE["last_status"] = verdict
+    _STUDY_STATE["last_rule"] = rule
+
+    if verdict == STATUS_STUDY:
+        _STUDY_STATE["skipped"] = ""
+        return False, "學業中，不打擾", {"status": verdict, "rule": rule}
+    if verdict != STATUS_NON_STUDY:
+        # unknown → 保守不動作
+        _STUDY_STATE["skipped"] = "unknown"
+        return False, "無法判定，不動作", {"status": verdict}
+
+    # ── 5) cooldown ──
+    #   ★ 用「分頁簽章」而不是純時間：同一個分頁不重複念，
+    #     換了別的非學業分頁 → 可以馬上念（真的在偷看新的東西）。
+    signature = "%s|%s" % (title, url)
+    if not state.should_warn(signature, cfg.get("cooldown", 1800), now=now):
+        _STUDY_STATE["skipped"] = "cooldown"
+        return False, "冷卻中", {"status": verdict, "skipped": "cooldown"}
+
+    # ── 6) 廣播提醒 ──
+    message = cfg.get("message") or "請好好看書，不要再看"
+    ok, msg = broadcast_tts(message, volume=cfg.get("volume"))
+    if not ok:
+        _STUDY_STATE["last_error"] = str(msg)
+        return False, "廣播失敗: %s" % msg, {"status": verdict}
+
+    state.mark_warned(signature, now=now)
+    _STUDY_STATE["last_warn_ts"] = now
+    _STUDY_STATE["warn_count"] = int(_STUDY_STATE.get("warn_count") or 0) + 1
+    _STUDY_STATE["skipped"] = ""
+    sys.stderr.write("[pc-remote] study guard: 提醒一次（非學業：%s / %s）\n"
+                     % (title[:60], rule))
+    return True, "已提醒", {"status": verdict, "rule": rule,
+                            "message": message}
+
+
+def _study_guard_loop():
+    """背景檢查迴圈。
+
+    ★ 間隔「每次重讀設定」→ 改設定檔後下一輪就生效，不用重啟。
+    """
+    while True:
+        try:
+            cfg = study_guard_load_config()
+            time.sleep(max(1.0, float(cfg.get("interval", 120))))
+            study_guard_check()
+        except Exception as err:  # noqa: BLE001
+            sys.stderr.write("[pc-remote] study guard loop error: %s\n" % err)
+            time.sleep(30)
+
+
+def study_guard_status():
+    """回傳學業提醒的狀態（給 /study/status 端點）。"""
+    cfg = study_guard_load_config()
+    data = chrome_state(force=False)
+    title = data.get("current_tab_title") or ""
+    url = data.get("current_tab_url") or ""
+    verdict, rule = classify(title, url,
+                             extra_study=cfg.get("extra_study", ""),
+                             extra_non_study=cfg.get("extra_non_study", ""))
+    return {
+        "enabled": cfg.get("enabled", False),
+        "interval": cfg.get("interval", 120),
+        "cooldown": cfg.get("cooldown", 1800),
+        "quiet_hours": study_guard_quiet_time(cfg=cfg),
+        "quiet_start": cfg.get("quiet_start", 23),
+        "quiet_end": cfg.get("quiet_end", 7),
+        "message": cfg.get("message", ""),
+        "volume": cfg.get("volume"),
+        "config_file": STUDY_GUARD_CONFIG_FILE,
+        "current_tab_title": title,
+        "current_tab_url": url,
+        "classify": verdict,
+        "rule": rule,
+        "runtime": dict(_STUDY_STATE),
+    }
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -3526,6 +3870,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif path == "/audio/status":
                 self._send(200, json.dumps(audio_status(), ensure_ascii=False),
                            "application/json")
+            elif path == "/study/status":
+                self._send(200, json.dumps(study_guard_status(),
+                                           ensure_ascii=False),
+                           "application/json")
+            elif path == "/study/check":
+                # ★ 手動觸發一次檢查（force=True → 穿透 TTL 快取）。
+                ok, msg, info = study_guard_check(force=True)
+                self._send(200, json.dumps({"ok": ok, "message": msg,
+                                           "info": info},
+                                          ensure_ascii=False),
+                           "application/json")
             elif path == "/chrome/screenshot/state":
                 self._send(200, json.dumps(
                     {"screenshot_enabled": screenshot_enabled()}, ensure_ascii=False),
@@ -3625,4 +3980,25 @@ if __name__ == "__main__":
     bind = os.environ.get("PC_REMOTE_BIND", "127.0.0.1")
     srv = Server((bind, port), Handler)
     sys.stderr.write(f"[pc-remote] listening on {bind}:{port} -> {WIN_IP}\n")
+    # ★ 學業提醒的背景檢查。
+    #   ★ 為什麼要在背景跑而不是靠 HA 輪詢：
+    #     提醒是「看到非學業內容就說一句」→ 需要一個自己的節奏，
+    #     而且不該干擾 HA 那邊的 30 秒輪詢。
+    #   ★ 為什麼「無論有沒有啟用都開執行緒」：
+    #     設定是執行期讀檔的 → 使用者寫完 /data/study_guard_<port>.json
+    #     就生效，不必重啟 add-on，也不用重建 image。
+    #     執行緒本身很便宜（睡著時不做事）。
+    _cfg0 = study_guard_load_config()
+    _t = threading.Thread(target=_study_guard_loop, daemon=True)
+    _t.start()
+    if _cfg0.get("enabled"):
+        sys.stderr.write(
+            "[pc-remote] study guard 已啟用：每 %ss 檢查一次，cooldown %ss，"
+            "安靜時段 %02d:00-%02d:00（台北）\n"
+            % (_cfg0.get("interval"), _cfg0.get("cooldown"),
+               _cfg0.get("quiet_start"), _cfg0.get("quiet_end")))
+    else:
+        sys.stderr.write(
+            "[pc-remote] study guard 目前未啟用"
+            "（設定檔：%s，寫入後即生效）\n" % STUDY_GUARD_CONFIG_FILE)
     srv.serve_forever()

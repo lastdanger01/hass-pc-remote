@@ -16,6 +16,7 @@
 | 前景視窗 | 目前前景視窗的標題與程式 |
 | 桌面截圖 | 抓遠端桌面畫面（可整體關閉，預設關閉） |
 | Windows 當喇叭 | 用 HA 的 TTS 把文字念出來，從遠端 PC 的喇叭播放 |
+| **學業提醒** | Chrome 目前分頁不是學業內容時，用喇叭說一句話（見下文） |
 
 ### 為什麼用「分頁索引」而不是標題來關閉？
 
@@ -107,6 +108,80 @@ title: Chrome 分頁（.238）
 action: pc_remote_status.close_chrome_tab
 data:
   index: 2
+```
+
+## 學業提醒（study guard）
+
+當遠端 Chrome 的「目前分頁」不是學業相關內容時，用那台電腦的喇叭說一句話
+（例如「請好好看書，不要再看」）。
+
+### 怎麼開？
+
+兩種方式，**設定檔改了立刻生效，不用重啟 add-on**：
+
+**方式一：直接寫設定檔**（add-on 的 `/data` 是資料卷，容器重建後保留）
+
+```json
+// /data/study_guard_8900.json（第一台）
+{
+  "enabled": true,
+  "interval": 300,
+  "cooldown": 1800,
+  "quiet_start": 23,
+  "quiet_end": 7,
+  "message": "請好好看書，不要再看"
+}
+```
+
+- 檔名裡的埠號對應被控電腦：`8900` = 第一台、`8901` = 第二台。
+- 兩個 daemon 各讀各的檔 → 兩台電腦的規則可以不同。
+
+**方式二：用 add-on 選項**（會寫進 add-on 設定，變更會重啟 add-on）
+
+| 選項 | 說明 |
+| --- | --- |
+| `pc1_study_guard` | 開啟／關閉（`on` / `off`） |
+| `pc1_study_guard_interval` | 檢查間隔（秒，預設 120） |
+| `pc1_study_guard_cooldown` | 兩次提醒至少隔幾秒（預設 1800） |
+| `pc1_study_guard_quiet_start` / `_quiet_end` | 安靜時段（台北時間，預設 23:00-07:00） |
+| `pc1_study_guard_message` | 要說的話 |
+| `pc1_study_guard_volume` | 音量；**留空 = 不覆寫**，沿用使用者自己的音量拉桿 |
+| `pc1_study_guard_extra_study` | 額外的學業關鍵字（逗號分隔） |
+| `pc1_study_guard_extra_non_study` | 額外的非學業關鍵字（逗號分隔） |
+
+（`pc2_` 前綴對應第二台。）
+
+### 怎麼判斷「學業相關」？
+
+依序檢查，**先命中學業就算學業**：
+
+1. **學業關鍵字**（中文課程／考試／學科、英文 `homework` `exam` `lecture` `course` …）
+2. **非學業網域**（YouTube、Instagram、Threads、Facebook、遊戲、購物 …）
+3. **非學業關鍵字**（電影、電視劇、動漫、綜藝、實況 …）
+4. 都不命中 → **不動作**（保守起見，誤報比漏報更煩人）
+
+★ 所以「YouTube 上看 Python 教學」會判成**學業**（關鍵字優先於網域），
+  而「YouTube 上看《琅琊榜》」會判成**非學業**。
+
+★ 英文關鍵字用「詞邊界」比對 → `exam` 不會誤判 `example.com`；
+  中文用子字串比對（中文沒有空白分詞）。
+
+### 什麼時候**不**提醒？
+
+寧可少講，不可亂講。以下情況一律不動作：
+
+| 情況 | 原因 |
+| --- | --- |
+| 安靜時段（預設 23:00-07:00 台北） | 喇叭在屋內，半夜出聲會吵到家人 |
+| 正在播放音訊 | 不插話蓋掉正在聽的東西 |
+| cooldown 內（預設 30 分鐘） | 切一下分頁再切回來，不該能洗掉 cooldown |
+| 判定結果是「不確定」 | 保守不動作 |
+
+### 除錯
+
+```bash
+curl "http://<daemon>:8900/study/status"   # 看目前判定與設定
+curl "http://<daemon>:8900/study/check"    # 手動觸發一次檢查
 ```
 
 ## 截圖預設關閉
