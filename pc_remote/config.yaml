@@ -11,6 +11,14 @@ startup: application
 boot: auto
 init: false
 host_network: true
+# ★ 掛載 supervisor 的 /ssl（HA OS 的 HTTPS 憑證與 Root CA）
+#   為什麼需要：
+#     HA OS 只對外開 HTTPS，而且憑證是「自簽 + 私有 Root CA」
+#     → 不掛 CA 的話 urllib 會 CERTIFICATE_VERIFY_FAILED → 完全連不上 HA。
+#     有了 /ssl/ha_root_ca.crt → 憑證「有驗證」而不是關掉驗證。
+#   ★ 掛了之後 /ssl 內會有：fullchain.pem / privkey.pem / ha_root_ca.crt
+map:
+  - ssl:ro
 ports:
   8900/tcp: 8900
   8901/tcp: 8901
@@ -29,7 +37,7 @@ options:
   pc1_session_user: ""
   pc1_transport: smb
   pc1_token: ""
-  # ★ Wake-on-LAN：目標機的 MAC（例 14:dd:a9:4f:bb:b0）。
+  # ★ Wake-on-LAN：目標機的 MAC（例 aa:bb:cc:dd:ee:ff）。
   #   被控電腦睡著時用 /wake 端點喚醒它。留空 = 不啟用 WoL。
   pc1_mac: ""
   # ── 第二台 PC（選用，留空 = 不啟用）───────────────────

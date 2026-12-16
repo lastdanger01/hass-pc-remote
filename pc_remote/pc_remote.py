@@ -2252,7 +2252,7 @@ def _fetch_media_to_remote(url, uniq):
         #   → 抓音檔直接失敗 → 500 → 沒聲音、沒進度條。
         #   → urllib.request 已在模組層級 import。
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=90) as resp:
+        with _ha_urlopen(req, timeout=90) as resp:
             data = resp.read()
         if not data:
             return None
@@ -2562,6 +2562,64 @@ HA_CLIENT_ID = os.environ.get("PC_HA_CLIENT_ID", "")
 HA_TOKEN_FILE = os.environ.get("PC_HA_TOKEN_FILE", "/app/ha_token.json")
 HA_TOKEN_CANDIDATES = [HA_TOKEN_FILE, "/app/ha_token.json"]
 
+# ★★ SSL：HA OS 的 HTTPS 是「自簽憑證 + 私有 Root CA」★★
+#   實測（某台 HA OS 機器，2026-12-16）：
+#     urllib.request.urlopen("https://<HA 位址>:8123/...")
+#     → URLError: [SSL: CERTIFICATE_VERIFY_FAILED]
+#       self-signed certificate in certificate chain
+#   → HA OS 只開 HTTPS（8123 的 http 沒在監聽）→ 沒有這段就完全連不上 HA。
+#   ★ 優先做法：掛載 supervisor 的 /ssl（config.yaml 需加 map: - ssl:ro），
+#     從裡面拿 ha_root_ca.crt 當 CA bundle → 憑證「有驗證」而不是關掉驗證。
+#   ★ 拿不到 CA 檔時才退回「不驗證」（僅限區網自簽環境的最後手段）。
+HA_CA_CANDIDATES = [
+    "/ssl/ha_root_ca.crt",
+    "/ssl/fullchain.pem",
+    "/ssl/homeassistant.crt",
+]
+_SSL_CTX_CACHE = {}
+
+
+def _ha_ssl_context():
+    """回傳 urllib / socket 用的 SSL context（能驗證 HA OS 的自簽憑證）。
+
+    ★ 快取結果（建立 context 要讀檔，之後每次請求都重建太慢）。
+    """
+    if "ctx" in _SSL_CTX_CACHE:
+        return _SSL_CTX_CACHE["ctx"]
+    ctx = None
+    try:
+        import ssl
+        ctx = ssl.create_default_context()
+        loaded = False
+        for path in HA_CA_CANDIDATES:
+            try:
+                if os.path.exists(path):
+                    ctx.load_verify_locations(path)
+                    loaded = True
+                    break
+            except OSError:
+                continue
+        if not loaded:
+            # ★ 沒有 CA 檔 → 不驗證（自簽環境的最後手段）
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+    except Exception:  # noqa: BLE001
+        ctx = None
+    _SSL_CTX_CACHE["ctx"] = ctx
+    return ctx
+
+
+def _ha_urlopen(req, timeout=30):
+    """開啟 URL（https 時套用 _ha_ssl_context）。
+
+    ★ 統一入口：所有對 HA 的請求都要走這裡，
+      否則自簽憑證環境會全部 CERTIFICATE_VERIFY_FAILED。
+    """
+    ctx = _ha_ssl_context()
+    if ctx is None:
+        return urllib.request.urlopen(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+
 
 # ★ 換 token 成功後記住 (端點, client_id)，下次直接用 → 不用每次都重試。
 _HA_TOKEN_CACHE = {"key": None, "token": None, "endpoint": None}
@@ -2715,7 +2773,7 @@ def _ha_external_url():
             req = urllib.request.Request(
                 f"{base}/api/config",
                 headers={"Authorization": f"Bearer {tok}"})
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with _ha_urlopen(req, timeout=10) as resp:
                 data = json.loads(resp.read().decode())
             url = data.get("external_url") or ""
             if url:
@@ -2796,7 +2854,7 @@ def _ha_try_token(endpoint, client_id, refresh_token):
         }).encode()
         req = urllib.request.Request(
             f"{endpoint}/auth/token", data=body, method="POST")
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with _ha_urlopen(req, timeout=20) as resp:
             tok = json.loads(resp.read().decode()).get("access_token")
         return tok or None
     except Exception:  # noqa: BLE001
@@ -2826,8 +2884,22 @@ def _ha_ws_call(command, **kwargs):
         base = "http://homeassistant:8123"
     host = base.split("//")[-1].split(":")[0]
     port = int(base.rsplit(":", 1)[-1]) if ":" in base else 8123
+    # ★★ wss:// 支援（HA OS 的 HTTPS 環境）★★
+    #   實測（某台 HA OS 機器，2026-12-16）：HA OS 只開 HTTPS，
+    #   而原本的實作只有明文 socket → https 端點連 WS 會失敗
+    #   （用 TLS 連到明文 port → handshake 直接斷）。
+    is_tls = base.startswith("https://")
     key = base64.b64encode(os.urandom(16)).decode()
     sock = socket.create_connection((host, port), timeout=20)
+    if is_tls:
+        # ★ 用 _ha_ssl_context() → 能驗證 HA OS 的自簽憑證
+        ctx = _ha_ssl_context()
+        if ctx is None:
+            import ssl as _ssl
+            ctx = _ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = _ssl.CERT_NONE
+        sock = ctx.wrap_socket(sock, server_hostname=host)
     try:
         sock.send((
             f"GET /api/websocket HTTP/1.1\r\nHost: {host}:{port}\r\n"
@@ -2931,6 +3003,36 @@ def _lan_ha_base():
     return "http://homeassistant:8123"
 
 
+def _ha_base_for_clients():
+    """回傳「遠端 Windows 連得到」的 HA 位址（保留 https://）。
+
+    ★ 與 _lan_ha_base 的差別：
+      _lan_ha_base 是「add-on 自己連 HA」用的（容器內 → 走 http://homeassistant:8123 最快）。
+      這裡是「音檔 URL 要給遠端 Windows 用」用的 → 必須是區網 IP + 對外協定。
+    ★ 為什麼要保留 https：
+      HA OS 只對外開 HTTPS（8123 的 http 未監聽）
+      → 若補成 http://<ip>:8123 → 遠端 Windows 取音檔會連線失敗。
+    ★ 音檔的 authSig 只涵蓋「路徑」→ 換主機不影響驗簽。
+    """
+    explicit = (HA_BASE or "").strip()
+    if explicit:
+        first = explicit.split(",")[0].strip().rstrip("/")
+        if first:
+            return first
+    # 換到 token 的端點（最可靠：它一定連得到）
+    ep = (_HA_TOKEN_CACHE.get("endpoint") or "").rstrip("/")
+    if ep.startswith("https://"):
+        return ep
+    # 本機區網 IP → 沿用 endpoint 的協定
+    scheme = "https" if ep.startswith("https://") else "http"
+    for ip in _local_ips():
+        if ip.startswith("172.1") or ip.startswith("172.2") or ip.startswith("172.3"):
+            continue
+        if ip.startswith("10.") or ip.startswith("192.168."):
+            return "%s://%s:8123" % (scheme, ip)
+    return ep or "http://homeassistant:8123"
+
+
 def resolve_ha_media(media_id):
     """把 media-source:// ID 解析成可公開 GET 的 URL。
 
@@ -2969,7 +3071,7 @@ def resolve_ha_media(media_id):
     #     但遠端 Windows 連不到那個名稱 → 音檔下載失敗 → 播放 2.6 秒就 ENDED，
     #     使用者只會覺得「播不到」。
     #   ★ 簽章 authSig 只涵蓋「路徑」→ 換主機不影響驗簽 → 可以放心用區網 IP。
-    base = _lan_ha_base()
+    base = _ha_base_for_clients()
     return True, base + path
 
 
@@ -3153,7 +3255,7 @@ def power_action(action="shutdown", delay=60):
     #     → 排定成功；
     #     改成直接執行 → 事件記錄 ID=1074 正確出現
     #     「The process C:\WINDOWS\system32\shutdown.exe ... on behalf of
-    #      DESKTOP-6CPRDS7\lastd」
+    #      <主機名>\<使用者>」
     #   → 直接執行時，shutdown.exe 在 session 死掉前就完成系統狀態登記。
     #
     #   ★ 副作用（可接受）：
