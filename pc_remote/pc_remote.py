@@ -43,6 +43,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.request
 import uuid
 
 WIN_IP = os.environ.get("PC_TARGET_IP", "")
@@ -517,8 +518,17 @@ def _schtasks_create(task, arg, user=None):
     st = "(Get-Date).AddMinutes(5).ToString('HH:mm')"
     return (
         f"$st={st};"
+        # ★★★ 一定要帶 /RP <密碼>（2026-12-16 實測）★★★
+        #   不帶密碼時 schtasks 建立出來的是 LogonType=Interactive 的任務，
+        #   這種任務沒有憑證可用 → /Run 會回「成功」但工作從來不執行
+        #   → LastTaskResult=267011 (0x41303 = 尚未執行) → 播放器秒退、沒聲音。
+        #   帶上 /RP → LogonType=InteractiveOrPassword → 真的會跑。
+        #   A/B 實測（.238）：
+        #     /IT 不帶 /RP → LastTaskResult=267011、marker 不存在
+        #     /IT 帶  /RP → LastTaskResult=0、marker 存在 ✅
+        #   ★ 密碼用 WIN_PASS（遠端帳號的密碼），不是本機的。
         f"schtasks.exe /Create /TN {task} /TR {tr} /SC ONCE /ST $st "
-        f"/RU {user} /RL HIGHEST /IT /F | Out-Null;"
+        f"/RU {user} /RP {ps_quote(WIN_PASS)} /RL HIGHEST /IT /F | Out-Null;"
     )
 
 
@@ -1761,7 +1771,18 @@ def set_screenshot_enabled(enabled):
 PLAY_PS = r"""
 $ErrorActionPreference = 'SilentlyContinue'
 $out = @()
-$url = '__URL__'
+# ★★ 音檔是「.42 端先抓下來、推到遠端」的，不是遠端自己去抓 ★★
+#   原因（實測 2026-12-16，.238）：
+#     HA 的 /media/local/xxx?authSig=... 簽章會綁住「簽章當下的客戶端 IP」
+#     → .42 抓得到（200），但遠端 Windows（.238）拿同一個 URL → 401。
+#     實測四種組合：
+#       authSig + percent-encoded  → 401
+#       authSig + 中文未編碼        → 401
+#       Bearer token + percent-enc → 200（10001153 bytes）
+#       Bearer token + 中文未編碼   → 404
+#     → 不把 HA token 丟進 Windows（安全考量），改由 .42 端代理下載。
+$mediafile = '__MEDIAFILE__'
+$mediauri = 'file:///' + ($mediafile -replace '\\','/')
 $stopfile = '__STOPFILE__'
 $volfile = '__VOLFILE__'
 # ★ 初始音量：__VOLUME__ 為空 → 沿用音量檔（= 使用者的音量拉桿值）
@@ -1781,7 +1802,7 @@ try {
   try { Remove-Item -LiteralPath $stopfile -Force -ErrorAction SilentlyContinue } catch {}
   $mp = New-Object System.Windows.Media.MediaPlayer
   $mp.Volume = [double]$volume
-  $mp.Open([Uri]$url)
+  $mp.Open([Uri]$mediauri)
   Start-Sleep -Milliseconds 700
   $out += ('OPEN HasAudio=' + $mp.HasAudio + ' Dur=' + $mp.NaturalDuration)
   # ★ 知道總長度 → 短音檔（TTS）可以用更短的取樣間隔
@@ -1887,6 +1908,8 @@ try {
   try { Remove-Item -LiteralPath $pausefile -Force -ErrorAction SilentlyContinue } catch {}
   # ★ 删掉自己的 .ps1（keep_running=True 時 .70 端不會幫忙删）
   try { Remove-Item -LiteralPath '__SELFPATH__' -Force -ErrorAction SilentlyContinue } catch {}
+  # ★ 删掉推下來的音檔（遠端不該留音檔）
+  try { Remove-Item -LiteralPath $mediafile -Force -ErrorAction SilentlyContinue } catch {}
   # ★ 狀態檔留著（保留 ENDED / STOPPED 的最終狀態）
   #   .42 端要靠它判斷「播完了」；刪掉 → 端點分不出「沒在播」和「剛播完」。
   #   下次播放時播放器會覆寫 → 不會殘留舊狀態。
@@ -2193,6 +2216,80 @@ def _remote_cleanup_play_scripts():
         sys.stderr.write("[pc-remote] cleanup play scripts failed: %s\n" % e)
 
 
+def _fetch_media_to_remote(url, uniq):
+    """把音檔抓下來、推到遠端 Windows。回傳遠端路徑或 None。
+
+    ★★ 為什麼要這樣做（實測 2026-12-16，.238）★★
+      HA 的 /media/local/xxx?authSig=xxx 簽章會綁住「簽章當下的客戶端 IP」
+      → .42 抓得到（HTTP 200），但遠端 Windows（.238）拿同一個 URL → 401。
+      實測四種組合（遠端 Windows 端）：
+        authSig + percent-encoded URL → 401
+        authSig + 中文未編碼 URL      → 401
+        Bearer token + percent-enc   → 200（10,001,153 bytes）
+        Bearer token + 中文未編碼     → 404
+      ★ 不把 HA token 丟進 Windows（安全考量）→ 改由 .42 端代理下載。
+      → 遠端播放器改播「本機檔案」，完全不需要它連 HA。
+
+    ★ 檔名用 ASCII（.mp3）→ 避開 Big5 編碼與 scp 路徑的問題。
+    """
+    # 1) 抓下來
+    local_media = _tmp("oc_media_%s.mp3" % uniq)
+    headers = {}
+    # ★★ 一定要把 URL 重新 percent-encode ★★
+    #   原因（實測 2026-12-16）：HA 端把整個音檔 URL 當成 query 參數傳給
+    #   /audio/play?url=...，而 urllib.parse.parse_qs 會把 %E8%8E%AB 解回
+    #   中文字元 → url 裡出現非 ASCII → urllib.request 組 request line 時
+    #   用 ASCII 編碼 → UnicodeEncodeError：
+    #     "'ascii' codec can't encode characters in position 17-22"
+    #   → 抓音檔直接失敗 → 播放器 HasAudio=False → 沒聲音、沒進度條。
+    #   → 重新 quote（保留 %XX 不二次編碼）。
+    url = urllib.parse.quote(url, safe=":/?&=%+@#$-_.!~*'(),")
+    try:
+        # ★ 不要在這裡 import urllib.request：
+        #   那會讓 urllib 變成「區域變數」→ 上面那行 urllib.parse.quote
+        #   會爆 UnboundLocalError:
+        #     "cannot access local variable 'urllib' where it is not associated with a value"
+        #   → 抓音檔直接失敗 → 500 → 沒聲音、沒進度條。
+        #   → urllib.request 已在模組層級 import。
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            data = resp.read()
+        if not data:
+            return None
+        with open(local_media, "wb") as fh:
+            fh.write(data)
+    except Exception as e:  # noqa: BLE001
+        sys.stderr.write("[pc-remote] 抓音檔失敗: %s\n" % e)
+        try:
+            os.unlink(local_media)
+        except OSError:
+            pass
+        return None
+    # 2) 推到遠端
+    remote_media = os.path.join(REMOTE_TEMP, "oc_media_%s.mp3" % uniq)
+    try:
+        if TRANSPORT == "ssh":
+            up = ssh_put(local_media, remote_media.replace("\\", "/"), timeout=180)
+            if "ERROR" in (up or "") or "Permission denied" in (up or ""):
+                return None
+        else:
+            remote_rel = remote_media.replace("\\", "/")[2:]
+            up = subprocess.run(
+                ["smbclient", f"//{WIN_IP}/C$", "-U", f"{WIN_USER}%{WIN_PASS}",
+                 "-c", f'put "{local_media}" "{remote_rel}"'],
+                capture_output=True, timeout=180)
+            upout = (up.stdout or b"").decode("utf-8", "replace")
+            if "NT_STATUS" in upout or "Error" in upout:
+                sys.stderr.write("[pc-remote] 推音檔失敗: %s\n" % upout.strip())
+                return None
+    finally:
+        try:
+            os.unlink(local_media)
+        except OSError:
+            pass
+    return remote_media
+
+
 def audio_play(url, volume=None, wait=25, title=None):
     """在遠端 Windows 播放 HTTP 音檔。
 
@@ -2218,7 +2315,11 @@ def audio_play(url, volume=None, wait=25, title=None):
     outfile = os.path.join(REMOTE_TEMP, "oc_play_%s.txt" % uniq)
     local_out = _tmp("oc_play_%s.ps1" % uniq)
     remote_ps = os.path.join(REMOTE_TEMP, "oc_play_%s.ps1" % uniq)
-    ps = (PLAY_PS.replace("__URL__", url.replace("'", "''"))
+    # ★★ 先抓音檔推到遠端（遠端自己抓 HA 會 401，見 _fetch_media_to_remote）★★
+    remote_media = _fetch_media_to_remote(url, uniq)
+    if not remote_media:
+        return False, "無法取得音檔（抓取或推送失敗）", {}
+    ps = (PLAY_PS.replace("__MEDIAFILE__", remote_media.replace("'", "''"))
           .replace("__VOLUME__", "" if volume is None else str(float(volume)))
           .replace("__STOPFILE__", STOP_FLAG)
           .replace("__PAUSEFILE__", PAUSE_FLAG)
