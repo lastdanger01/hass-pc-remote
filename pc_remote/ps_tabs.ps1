@@ -84,8 +84,22 @@ param($h, $l)
 }
 [void][TB]::EnumWindows($cb, [IntPtr]::Zero)
 
+# ★★ 視窗標題 → 分頁標題的後備 ★★
+#   視窗標題格式：「<分頁標題> - Google Chrome」
+#   全螢幕時 Chrome 把分頁列整個隱藏 → UIA 抓不到 Tab 元素
+#   → 這時用視窗標題去掉瀏覽器後綴，當作「目前分頁標題」。
+function Get-CleanTitle([string]$t) {
+  if(-not $t){ return '' }
+  $suffixes = @(' - Google Chrome',' - Microsoft Edge',' - Chromium',' - Brave',' - Opera',' - Vivaldi')
+  foreach($s in $suffixes){
+    if($t.EndsWith($s)){ return $t.Substring(0, $t.Length - $s.Length) }
+  }
+  return $t
+}
+
 foreach($w in $handles){
   [void]$out.Add('WIN|' + $w.pid + '|' + $w.exe + '|' + $w.t + '|' + $w.vis + '|' + $w.fg)
+  $tabFound = $false
   try{
     $el = [System.Windows.Automation.AutomationElement]::FromHandle($w.h)
     $els = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
@@ -102,6 +116,7 @@ foreach($w in $handles){
     foreach($e in $els){
       try{
         if($e.Current.ClassName -eq 'Tab'){
+          $tabFound = $true
           $sel = $false
           try{
             $sp = $e.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
@@ -129,6 +144,18 @@ foreach($w in $handles){
     }
   }catch{
     [void]$out.Add('ERR|' + $_.Exception.Message)
+  }
+  # ★ 後備：抓不到任何分頁 → 用視窗標題合成目前分頁 ★
+  #   為什麼需要（實測 2026-12-16，.79）：
+  #     Chrome 處於「全螢幕」時，Chrome 把分頁列隱藏 → UIA 樹裡沒有 Tab 元素
+  #     （.79 只枚舉到 82 個元素、0 個 Tab；.238 一般視窗是 1125 個元素、5 個 Tab）
+  #     → 分頁清單會是空的 → HA 的 sensor 全部顯示「無」。
+  #   ★ 網址仍由 OMNI（網址欄）與 History 補上。
+  if(-not $tabFound){
+    $clean = Get-CleanTitle $w.t
+    if($clean){
+      [void]$out.Add('TAB|True|' + $clean)
+    }
   }
 }
 
