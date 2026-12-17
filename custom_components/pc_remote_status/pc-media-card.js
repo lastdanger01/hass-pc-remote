@@ -217,26 +217,42 @@ class PcMediaCard extends HTMLElement {
     this._ensureTimer();
   }
 
-  /* ★ 讓條自己動：每 250ms 重算一次插值後的位置 */
+  /* ★ 讓條自己動：每 250ms 重算一次插值後的位置
+   * ★ 效能（2026-12-17 修正）：原本每 tick 都 `times.innerHTML = ...`
+   *   → 每次都重建 3 個 DOM 子節點 → 強制 layout/paint
+   *   → HA 儀表板分頁的 renderer 吃到 64~90% 單核（實測 .79, 19:21）
+   *   → 風扇一直轉。
+   *   改成：只改 textContent（不重建節點），且只在「顯示的字串真的變了」
+   *   才寫入 → 每秒最多寫 3 次，其餘 tick 完全不碰 DOM。
+   *   進度條的 width 用 CSS transition 平滑移動 → 視覺上仍是連續的。
+   */
   _ensureTimer() {
     if (this._timer) return;
+    this._lastTimes = null;
     this._timer = window.setInterval(() => {
       if (this._state !== "playing") return;
       const root = this.shadowRoot;
       if (!root) return;
       const cur = this._currentPos();
       const dur = this._duration;
+      if (cur === null || !dur) return;
       const bar = root.querySelector(".bar > i");
       const times = root.querySelector(".times");
-      if (cur === null || !dur) return;
       const pct = Math.min(100, Math.max(0, (cur / dur) * 100));
       if (bar) bar.style.width = pct + "%";
-      if (times) {
-        const remain = Math.max(0, dur - cur);
-        times.innerHTML =
-          `<span>${this._fmt(cur)}</span>` +
-          `<span>-${this._fmt(remain)}</span>` +
-          `<span>${this._fmt(dur)}</span>`;
+      if (!times) return;
+      const remain = Math.max(0, dur - cur);
+      const s0 = this._fmt(cur);
+      const s1 = "-" + this._fmt(remain);
+      const s2 = this._fmt(dur);
+      const key = s0 + "|" + s1 + "|" + s2;
+      if (key === this._lastTimes) return;   // 字串沒變 → 完全不碰 DOM
+      this._lastTimes = key;
+      const spans = times.children;
+      if (spans.length === 3) {
+        if (spans[0].textContent !== s0) spans[0].textContent = s0;
+        if (spans[1].textContent !== s1) spans[1].textContent = s1;
+        if (spans[2].textContent !== s2) spans[2].textContent = s2;
       }
     }, 250);
   }
