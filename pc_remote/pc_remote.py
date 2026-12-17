@@ -1286,7 +1286,15 @@ _HIST_TITLE_CACHE = {"ts": 0.0, "titles": {}}
 #   ★ 為什麼不能再更低：
 #     每次刷新都要在遠端 Windows session 1 跑一次 PowerShell UIA 掃描
 #     （實測約 12–14 秒，且會在桌面彈出隱藏視窗）→ 太頻繁會吵。
-CHROME_TABS_TTL = float(os.environ.get("PC_CHROME_TABS_TTL", "20"))
+# ★★★ TTL 必須 >= HA 的輪詢間隔（coordinator 的 SCAN_INTERVAL = 30 秒）★★★
+#   否則快取永遠失效：每次 HA 輪詢都 cache miss → 每次都真的跑一次
+#   session 1 的 UIA 分頁讀取器 → 每次都要 Add-Type 重新編譯 C#（csc.exe）
+#   → Defender 反覆掃描 → ★ 風扇不時嗡嗡作響 ★
+#   實測（.79, 2026-12-17 19:25）：oc_tabs_stable.ps1 每 ~34~37 秒啟動一次，
+#   單次 0.47 CPU 秒 + 觸發一次 csc.exe 編譯。
+#   設成 120 → 4 次輪詢才真的掃 1 次 → 遠端負載降到 1/4。
+#   ★ 「重新整理 Chrome 狀態」按鈕走 force=1 → 會穿透快取立刻重掃，不受影響。
+CHROME_TABS_TTL = float(os.environ.get("PC_CHROME_TABS_TTL", "120"))
 _CHROME_TABS_CACHE = {"ts": 0.0, "data": None}
 
 # ★ stable_name → 已上傳腳本的內容 hash（內容沒變就不重傳，
@@ -4119,7 +4127,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif path == "/chrome/state":
                 # ★ force 參數（2026-12-15 修）：
                 #   原本這個端點完全忽略 force → 就算呼叫端明確要求最新資料，
-                #   也會拿到最舊 90 秒前的 TTL 快取。
+                #   也會拿到最舊的 TTL 快取（現在 TTL = 120 秒）。
                 #   → HA 的「重新整理 Chrome 狀態」按鈕按了沒反應，
                 #     使用者看到「Chrome 內容不及時」。
                 #   現在 force=1 會真正穿透快取，重新掃一次遠端。
