@@ -62,17 +62,27 @@ def test_media_key_is_stable_per_url():
     assert key(url) != key(url + "x")
 
 
-def test_ps_tabs_uses_cached_dll():
-    """ps_tabs.ps1 必須先嘗試 Add-Type -Path（不啟動 csc.exe）。"""
-    path = os.path.join(HERE, "..", "pc_remote", "ps_tabs.ps1")
-    with open(path, encoding="utf-8") as fh:
-        body = fh.read()
-    assert "oc_tb.dll" in body
-    assert "Add-Type -Path $tbDll" in body
-    # Add-Type -OutputAssembly 只在「沒有 DLL」時才走（第一次）
-    assert "Add-Type -TypeDefinition $tbSrc -OutputAssembly" in body
-    # 不可再有裸的 Add-Type @'...' 形式（那會每次都編譯）
-    assert "Add-Type @'" not in body
+def test_ps_scripts_use_cached_dll():
+    """★ 所有 .ps1 都必須先嘗試 Add-Type -Path（不啟動 csc.exe）。
+
+    為什麼重要：Add-Type 帶原始碼 → PowerShell 每次執行都啟動 csc.exe
+    編譯一份「新的」DLL → 每次都是新產生的檔案 → Defender 每次重掃
+    → MsMpEng 佔 CPU、風扇暴衝（.79 上實測）。
+    """
+    scripts = ["ps_tabs.ps1", "ps_close_tab.ps1",
+               "ps_window_info.ps1", "ps_annotated_shot.ps1"]
+    for name in scripts:
+        path = os.path.join(HERE, "..", "pc_remote", name)
+        with open(path, encoding="utf-8") as fh:
+            body = fh.read()
+        # 不可再有裸的 Add-Type @'...' 形式（那會每次都編譯）
+        assert "Add-Type @'" not in body, name
+        # 必須有快取 DLL 的載入路徑
+        assert "Add-Type -Path" in body, name
+        # 編譯只在「沒有 DLL」時才走（第一次）
+        assert "-OutputAssembly" in body, name
+        # 必須有 fallback（編譯/存檔失敗時退回記憶體編譯 → 功能不受影響）
+        assert "TypeDefinition" in body, name
 
 
 def test_study_guard_classification():

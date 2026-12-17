@@ -1,7 +1,14 @@
 $ErrorActionPreference='SilentlyContinue'
 $out = New-Object System.Collections.ArrayList
 
-Add-Type @'
+# ★★★★★ 2026-12-17 修正：不要每次執行都叫 csc.exe 編譯 ★★★★★
+#   原因：Add-Type 帶原始碼 → PowerShell 會啟動 csc.exe 編譯一份新的 DLL
+#     → 每次都是「新產生的 .dll」→ Windows Defender 必須即時掃描
+#     → MsMpEng 佔 CPU、風扇暴衝
+#   修法：★ 編譯一次存成固定檔名的 DLL，之後只用 Add-Type -Path 載入 ★
+#     → 載入既有 DLL 完全不會啟動 csc.exe → Defender 不動 → 風扇安靜
+#   （檔名固定 → Defender 掃過一次就有快取）
+$ocSrc = @'
 using System;
 using System.Text;
 using System.Runtime.InteropServices;
@@ -17,6 +24,25 @@ public class OCW {
  public struct RECT { public int Left, Top, Right, Bottom; }
 }
 '@
+$ocDll = Join-Path $env:TEMP 'oc_ocw.dll'
+$ocOk = $false
+if(Test-Path $ocDll){
+  # 已有編譯好的 DLL → 直接載入（★ 不會啟動 csc.exe ★）
+  try{ Add-Type -Path $ocDll -ErrorAction Stop; $ocOk = $true }catch{}
+}
+if(-not $ocOk){
+  # 沒有 → 編譯一次並存檔（下次就會走上面那條路徑）
+  try{
+    Add-Type -TypeDefinition $ocSrc -OutputAssembly $ocDll -OutputType Library -ErrorAction Stop
+    Add-Type -Path $ocDll -ErrorAction Stop
+    $ocOk = $true
+  }catch{
+    # 編譯/存檔失敗（例：檔案被鎖）→ 退回記憶體編譯（功能不受影響，只是慢）
+    try{ Add-Type -TypeDefinition $ocSrc -ErrorAction Stop; $ocOk = $true }catch{}
+  }
+}
+if(-not $ocOk){ Write-Output 'ERR|AddType compile failed'; exit 1 }
+
 
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
