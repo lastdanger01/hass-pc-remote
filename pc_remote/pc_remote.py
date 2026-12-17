@@ -283,6 +283,47 @@ def atexec(command, timeout=90):
         return f"ERROR: {e}"
 
 
+# ★ cmd.exe 的命令列長度上限 = 8191 字元
+_CMD_LINE_LIMIT = 8191
+# ★ 留一點餘裕給 atexec 組出來的 "cmd.exe /C <cmd> > %windir%\Temp\<f> 2>&1"
+_CMD_LINE_SAFE = 7600
+
+
+def _ps_compressed_bootstrap(ps):
+    r"""把長 PowerShell 腳本 gzip+base64 壓縮後，附一段極短的 bootstrap 解壓執行。
+
+    ★★ 為什麼需要（實測 .79，2026-12-17）：
+      impacket atexec 實際執行的是
+        cmd.exe /C <command> > %windir%\Temp\<file> 2>&1
+      而 cmd.exe 的命令列上限是 8191 字元 → 指令被「靜靜地」截斷 →
+      排程任務沒有產生輸出檔 → 之後讀 ADMIN$\Temp\<file> 時
+      impacket 丟出 STATUS_OBJECT_NAME_NOT_FOUND（0xc0000034）。
+      症狀超級具迷惑性：同一支腳本「讀」正常、「寫」失敗，
+      因為讀的那份剛好沒超過上限。
+      （實測：SYSTEM_VOL 設定 8234 字元失敗 / 讀取 6898 字元成功）
+
+    ★ 解法：gzip 後再 base64，長度通常掉到 1/3 左右 → 一定在門檻內。
+      bootstrap 本身很短（只有解壓 + &([scriptblock]::Create(...))），
+      輸出、錯誤、退出碼語意跟原腳本完全一致。
+    """
+    import gzip as _gzip
+    import io as _io
+    buf = _io.BytesIO()
+    with _gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=9, mtime=0) as g:
+        g.write(ps.encode("utf-8"))
+    b64 = base64.b64encode(buf.getvalue()).decode()
+    boot = (
+        "$b=[Convert]::FromBase64String('" + b64 + "');"
+        "$ms=[System.IO.MemoryStream]::new($b);"
+        "$gz=[System.IO.Compression.GZipStream]::new($ms,"
+        "[System.IO.Compression.CompressionMode]::Decompress);"
+        "$sr=[System.IO.StreamReader]::new($gz,[System.Text.Encoding]::UTF8);"
+        "$s=$sr.ReadToEnd();$sr.Close();"
+        "& ([scriptblock]::Create($s))"
+    )
+    return boot
+
+
 def run_ps(ps, timeout=90):
     """執行一段 PowerShell 並回傳輸出（session 0）。
 
@@ -291,10 +332,17 @@ def run_ps(ps, timeout=90):
       - 內層的單引號/雙引號/$/反引號/重導向都不需要跳脫
       ★ 舊版 smb 通道用 -Command "{...}" → 引號被 cmd.exe 拆掉 →
         症狀是「指令靜靜地沒做事」（stop flag 寫不出來就是這樣來的）。
+
+    ★ 長度超過 cmd.exe 上限時自動改走 gzip 壓縮路徑（見 _ps_compressed_bootstrap）。
     """
     enc = base64.b64encode(ps.encode("utf-16-le")).decode()
     cmd = ("powershell -NoProfile -WindowStyle Hidden "
            f"-EncodedCommand {enc}")
+    if len(cmd) > _CMD_LINE_SAFE:
+        boot = _ps_compressed_bootstrap(ps)
+        enc2 = base64.b64encode(boot.encode("utf-16-le")).decode()
+        cmd = ("powershell -NoProfile -WindowStyle Hidden "
+               f"-EncodedCommand {enc2}")
     if TRANSPORT == "ssh":
         return ssh_run(cmd, timeout=timeout).strip()
     return atexec(cmd, timeout=timeout)
@@ -303,6 +351,121 @@ def run_ps(ps, timeout=90):
 def ps_quote(s):
     """把字串安全地塞進 PowerShell 單引號字串（'' 為跳脫）。"""
     return "'" + s.replace("'", "''") + "'"
+
+
+# ★★★★★ session 1 的主控台閃現修正 ★★★★★
+# 症狀：使用者桌面上每隔 ~30 秒閃出一次藍色「Windows PowerShell」視窗，
+#       打字打到一半會被打斷（焦點被搶走）。
+#
+# 真因（實測 .79，2026-12-17）：
+#   HA 每 30 秒輪詢一次 /chrome/state → daemon 在 session 1 用排程工作
+#   啟動 powershell.exe → Windows 先配一個 conhost（主控台宿主）→
+#   視窗已經被建立並顯示 → 之後才套 -WindowStyle Hidden 把它藏起來。
+#   → 那「已經顯示過的瞬間」就是看到的藍色閃現。
+#   證據（session 1 忙碌輪詢抓到的現場）：
+#     t=8.946  CLS=ConsoleWindowClass PROC=powershell PID=8468 sess=1
+#   間隔 ~34 秒 = HA 的 SCAN_INTERVAL(30s) + 快取失效 → 完全吻合。
+#
+# 解法：不要讓排程工作直接啟動 powershell.exe，改用 wscript.exe。
+#   wscript.exe 是 GUI 子系統程式 → 本身不會配置主控台 → 沒有視窗可閃。
+#   它再用 WScript.Shell.Run(..., 0, False) 啟動 powershell，
+#   0 = SW_HIDE（隱藏啟動）、False = 不等待 → 從頭到尾沒有可見視窗。
+#
+# A/B 實測（.79，同一台機器同一段時間內）：
+#   A wscript.exe 啟動器 → t=14.918 無任何 ConsoleWindowClass 紀錄 ✅
+#   B 直接 powershell   → t=48.889 ConsoleWindowClass PID=22108 ❌
+#   （另外 t=82.958 又抓到一次，也是 B 的時段）
+#
+# ★ 只改「啟動器」，不改腳本內容與執行語意：
+#   - 腳本仍然跑在 session 1（/IT 不變）→ 桌面與音訊裝置照常可用
+#   - 仍然 -WindowStyle Hidden（雙保險）
+#   - 仍然用 -File <固定檔名>（Defender 快取不受影響）
+# ★ 開關：PC_NO_CONSOLE_FLASH=0 可關閉（回到舊行為，方便二分比對）。
+_NO_CONSOLE_FLASH = os.environ.get(
+    "PC_NO_CONSOLE_FLASH", "1").strip().lower() not in ("0", "false", "no", "off")
+
+# ★ wscript.exe 的絕對路徑：
+#   schtasks 的 /TR 動作是在「排程工作服務」底下解析的，
+#   它的 PATH 不一定包含 System32 → 用相對的 "wscript.exe" 會
+#   「找不到指定的檔案」→ 遠端根本沒跑 → read failed。
+#   （實測 .79：直接 Start-Process wscript.exe 正常，
+#     但 schtasks /TR 用相對路徑 → 工作跑不起來）
+_WSCRIPT_PATH = r"C:\Windows\System32\wscript.exe"
+
+# VBS 啟動器內容（固定字串 → 內容雜湊固定 → Defender 只掃一次）
+_VBS_LAUNCHER_BODY = (
+    'Dim sh, cmd\r\n'
+    'Set sh = CreateObject("WScript.Shell")\r\n'
+    'cmd = "powershell.exe -NoProfile -WindowStyle Hidden '
+    '-ExecutionPolicy Bypass -File ""{ps1}"""\r\n'
+    'sh.Run cmd, 0, False\r\n'
+)
+
+
+# ★ 已上傳的啟動器檔案內容雜湊（避免重複覆寫觸發 Defender 重掃）
+_LAUNCHER_UPLOADED = {}
+
+
+def _write_launcher(path, body):
+    """寫啟動器檔案；內容沒變就不重傳（Defender 關鍵）。
+
+    ★ 為什麼要這個：
+      覆寫遠端 .v1s → Defender 視為新寫入 → 每次都重掃 → 風扇狂轉。
+      內容固定 → 只傳一次 → 之後 Defender 直接用快取。
+    """
+    h = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    if _LAUNCHER_UPLOADED.get(path) == h:
+        return
+    write_remote_text(path, body)
+    _LAUNCHER_UPLOADED[path] = h
+
+
+def _win_path(p):
+    """把路徑正規化為 Windows 的反斜線形式。
+
+    ★ 為什麼需要：
+      REMOTE_TEMP 是 Windows 路徑，但 os.path.join 在 Linux 上用「/」拼接 →
+      會產生 C:\\Users\\x\\AppData\\Local\\Temp/oc_tabs.ps1 这种混合斜線。
+      PowerShell 的 -File 能接受混合斜線，
+      但 VBS 裡的 WScript.Shell.Run 啟動器對路徑比較挑，
+      實測混合斜線會讓啟動器找不到腳本 → 「read failed」。
+      → 一律正規化成全反斜線（與 A/B 實測通過的形式一致）。
+    """
+    return p.replace("/", "\\")
+
+
+def _session1_launcher(remote_ps):
+    """回傳 (schtasks 的 /TR 值, 需要一併上傳的檔案清單)。
+
+    ★ remote_ps 是遠端 .ps1 的完整路徑（Windows 反斜線形式）。
+    ★ 回傳的 /TR 會被 schtasks 存進工作定義，長度限制 262 字元 → 路徑不能太長。
+    """
+    if not _NO_CONSOLE_FLASH:
+        return '"powershell.exe -NoProfile -WindowStyle Hidden ' \
+               '-ExecutionPolicy Bypass -File %s"' % _win_path(remote_ps), []
+    remote_ps = _win_path(remote_ps)
+    vbs_path = remote_ps.replace(".ps1", "_launch.vbs")
+    body = _VBS_LAUNCHER_BODY.format(ps1=remote_ps)
+    return '"%s //B //Nologo %s"' % (_WSCRIPT_PATH, vbs_path), [(vbs_path, body)]
+
+
+def _session1_launcher_enc(enc):
+    """run_in_session1 的啟動器（-EncodedCommand 版本）。
+
+    與 _session1_launcher 相同思路，只是啟動的是 -EncodedCommand。
+    ★ VBS 檔放在固定名稱 → 內容固定 → Defender 只掃一次。
+    """
+    if not _NO_CONSOLE_FLASH:
+        return None, []
+    vbs_path = _win_path(os.path.join(REMOTE_TEMP, "oc_enc_launch.vbs"))
+    body = (
+        'Dim sh, cmd\r\n'
+        'Set sh = CreateObject("WScript.Shell")\r\n'
+        'cmd = "powershell.exe -NoProfile -WindowStyle Hidden '
+        '-ExecutionPolicy Bypass -EncodedCommand ' + enc + '"\r\n'
+        'sh.Run cmd, 0, False\r\n'
+    )
+    return '"%s //B //Nologo %s"' % (_WSCRIPT_PATH, vbs_path), [(vbs_path, body)]
 
 
 def is_safe_target(prog):
@@ -513,11 +676,15 @@ def run_in_session1(ps_script, wait=10, wait_for_file=None):
     # ★★ 用 schtasks.exe 取代 Register-ScheduledTask（省 ~9 秒，見 _schtasks_create）
     arg2 = ("-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass "
             f"-EncodedCommand {enc}")
+    # ★ 主控台閃現修正：改用 wscript.exe 啟動（GUI 子系統 → 不建主控台）
+    tr_value, extra_files = _session1_launcher_enc(enc)
+    for path, body in extra_files:
+        _write_launcher(path, body)
     ps = (
         f"$ErrorActionPreference='SilentlyContinue';"
         f"schtasks.exe /Delete /TN {task} /F | Out-Null;"
         f"try{{"
-        f"{_schtasks_create(task, arg2)}"
+        f"{_schtasks_create(task, arg2, tr_value=tr_value)}"
         f"schtasks.exe /Run /TN {task} | Out-Null;"
         f"{poll}"
         f"Write-Output ('OC_LAST=' + (Get-ScheduledTaskInfo -TaskName {task}).LastTaskResult);"
@@ -528,7 +695,7 @@ def run_in_session1(ps_script, wait=10, wait_for_file=None):
     return run_ps(ps)
 
 
-def _schtasks_create(task, arg, user=None):
+def _schtasks_create(task, arg, user=None, tr_value=None):
     """產生 schtasks.exe 建立指令（取代慢吞吞的 Register-ScheduledTask）。
 
     ★★ 為什麼改用 schtasks.exe（實測 .79，2026-12-15）：
@@ -548,13 +715,28 @@ def _schtasks_create(task, arg, user=None):
     user = user or WIN_SESSION_USER
     # ★ /TR 的值必須整包用引號包起來，否則 cmd.exe 會把參數拆開
     #   → 會出現「錯誤: 系統找不到指定的檔案。」（找不到 powershell.exe）
-    tr = '"powershell.exe %s"' % arg
+    # ★ tr_value：呼叫端已決定啟動器（wscript.exe 或 powershell.exe）時直接傳入。
+    tr = tr_value or ('"powershell.exe %s"' % arg)
     # ★★ /ST 的時間值必須在同一次呼叫裡算出來並帶進去：
     #   原本這裡只算出 $st 變數卻沒放進回傳字串 → 遠端收到空的 /ST
     #   → schtasks 建立失敗 → 排程工作從來沒跑 → 讀不到檔案 → "read failed"
     #   （踩過了，別改回去）
     #   用 +5 分鐘而不是 +1 分鐘：跨整點時 /ST 必須仍在未來。
     st = "(Get-Date).AddMinutes(5).ToString('HH:mm')"
+    # ★★★ 一定要帶 /SD 遠期日期（2026-12-17 實測 .79 的真兇）★★★
+    #   沒有 /SD 時，`schtasks /Create /SC ONCE /ST <現在+5分>`
+    #   會把那個時間當成「真的會到點觸發」→ 5 分鐘後排程工作自己再跑一次。
+    #   實測（.79 播放時）：
+    #     18:04:57 建立 OpenClawPlay_844599c51166（trigger=18:09:00）
+    #     18:09:09 它自己觸發 → 又起一個 powershell 播放器行程
+    #              → 又多一個 conhost.exe → session 1 前景被搶、桌面閃爍
+    #   keep_running=True 的播放器特別慘：任務不會被清掉 → 每次播放都留一個
+    #   「5 分鐘後會自己再跳一次」的定時炸彈 → 音訊重疊播放 + 週期性搶焦點。
+    #   → 用 /SD 2099/01/01 讓觸發點遠到不可能到達；
+    #     我們永遠靠 `schtasks /Run` 手動觸發 → 行為完全不變，
+    #     實測過 OCTestNoAuto：建立成功、手動 /Run 照跑（FIRED 有輸出）、
+    #     但不會自己觸發。
+    #   ★ 格式必須是 yyyy/mm/dd（schtasks 的 locale 格式）。
     return (
         f"$st={st};"
         # ★★★ 一定要帶 /RP <密碼>（2026-12-16 實測）★★★
@@ -566,7 +748,7 @@ def _schtasks_create(task, arg, user=None):
         #     /IT 不帶 /RP → LastTaskResult=267011、marker 不存在
         #     /IT 帶  /RP → LastTaskResult=0、marker 存在 ✅
         #   ★ 密碼用 WIN_PASS（遠端帳號的密碼），不是本機的。
-        f"schtasks.exe /Create /TN {task} /TR {tr} /SC ONCE /ST $st "
+        f"schtasks.exe /Create /TN {task} /TR {tr} /SC ONCE /SD 2099/01/01 /ST $st "
         f"/RU {user} /RP {ps_quote(WIN_PASS)} /RL HIGHEST /IT /F | Out-Null;"
     )
 
@@ -707,6 +889,13 @@ def _run_scheduled(ps_script, remote_ps, task, wait, wait_for_file,
         poll = f"Start-Sleep -Seconds {wait};"
     arg = ("-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass "
            f"-File {remote_ps}")
+    # ★★ 主控台閃現修正（2026-12-17）：
+    #   排程工作不直接啟動 powershell.exe，改由 wscript.exe（GUI 子系統）啟動
+    #   → 從頭到尾不會建立可見主控台 → 使用者桌面不再每 30 秒閃一次藍窗。
+    #   詳細原因與 A/B 實測見 _session1_launcher 的說明。
+    tr_value, extra_files = _session1_launcher(remote_ps)
+    for path, body in extra_files:
+        _write_launcher(path, body)
     # ★ keep_running=True（音訊播放器用）：
     #   不要在 finally 裡 Unregister-ScheduledTask ——
     #   取消註冊一個「正在執行」的排程工作會直接殺掉它 → 播放器秒退 → 沒聲音。
@@ -727,12 +916,19 @@ def _run_scheduled(ps_script, remote_ps, task, wait, wait_for_file,
     if stable_name:
         # 排程工作仍要刪（它本身不佔 CPU），只是不刪 .ps1
         cleanup = f"schtasks.exe /Delete /TN {task} /F | Out-Null;"
+    # ★ 啟動器 .vbs 也要一起清（否則每次非 stable 呼叫都留下一個孤兒檔）：
+    #   stable_name 的啟動器要保留（Defender 快取）→ 不刪。
+    if extra_files and not stable_name and not keep_running:
+        for path, _body in extra_files:
+            cleanup += (f"try{{Remove-Item -LiteralPath "
+                        f"\"{path}\" -Force -ErrorAction SilentlyContinue}}catch{{}}")
+        _LAUNCHER_UPLOADED.pop(path, None)
     # ★★ 用 schtasks.exe 取代 Register-ScheduledTask（省 ~9 秒，見 _schtasks_create）
     ps = (
         f"$ErrorActionPreference='SilentlyContinue';"
         f"schtasks.exe /Delete /TN {task} /F | Out-Null;"
         f"try{{"
-        f"{_schtasks_create(task, arg)}"
+        f"{_schtasks_create(task, arg, tr_value=tr_value)}"
         f"schtasks.exe /Run /TN {task} | Out-Null;"
         f"{poll}"
         f"Write-Output ('OC_LAST=' + (Get-ScheduledTaskInfo -TaskName {task}).LastTaskResult);"
@@ -2030,52 +2226,236 @@ def audio_set_volume(volume):
     return ok, ("volume=%.2f" % vol)
 
 
-# ★ Windows 系統輸出音量（waveOut 層）
+# ★ Windows 系統輸出音量（音訊端點層 / CoreAudio）
 # ★ 為什麼需要：
 #   MediaPlayer.Volume 是「應用程式音量」（第二層），
 #   真正決定喇叭響度的是「音訊端點的系統主音量」（第一層）。
 #   → 拉桿調到 100% 但系統音量很低時，使用者聽起來「沒有比較大聲」。
 #   → 提供這個端點，讓使用者可以把遠端 Windows 的系統音量一次拉高。
-# ★ waveOutSetVolume 實測可用（rc=0）；waveOutGetVolume 在 Win11 回 0xFFFFFFFF（不支援查詢），
-#   所以這裡只能寫入、不能回讀。
+#
+# ★★★★★ 2026-12-17：waveOut 路徑是「假成功」，已改用 CoreAudio ★★★★★
+#   舊實作用 waveOutSetVolume（winmm.dll）：
+#     waveOutOpen  rc=0
+#     waveOutSetVolume rc=0   ← 回報成功
+#     → 但端點主音量「完全沒變」（26% → 26%）
+#   實測 A/B（.79，同一秒內）：
+#     waveOutSetVolume(100)          → 端點主音量 26% → 26%  ❌ 空操作
+#     CoreAudio SetMasterVolumeLevelScalar(100) → 26% → 100%  ✅
+#   為什麼 waveOut 不行：
+#     waveOutSetVolume 作用在「波動輸出裝置（wave device）」層，
+#     而 Windows 10+ 的實際輸出音量是由「音訊端點（IAudioEndpointVolume）」控制。
+#     waveOut 對預設渲染端點的回寫會被端點層覆蓋 → 看似 rc=0，實際沒效果。
+#   → 所以這裡改用 CoreAudio IAudioEndpointVolume.SetMasterVolumeLevelScalar，
+#     並且「設定後立刻回讀」確認真的寫入（rc=0 不代表成功）。
+#
+# ★ COM vtable 槽位必須照「介面宣告順序」排（槽號 = 第 N 個方法，3 起算）：
+#   IAudioEndpointVolume 的順序是
+#     3 RegisterControlChangeNotify   4 UnregisterControlChangeNotify
+#     5 GetChannelCount               6 SetMasterVolumeLevel
+#     7 SetMasterVolumeLevelScalar    8 GetMasterVolumeLevel
+#     9 GetMasterVolumeLevelScalar   10 SetChannelVolumeLevel
+#    11 SetChannelVolumeLevelScalar 12 GetChannelVolumeLevel
+#    13 GetChannelVolumeLevelScalar 14 SetMute
+#    15 GetMute                     16 GetVolumeRange
+#   （先前把 GetMute 誤放在 slot 9 → 實際打到 GetMasterVolumeLevelScalar → ArgumentException）
 SYSTEM_VOL_PS = r"""
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
+
+[Guid("5CDF2C82-841E-4546-9722-0CF74078229A")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface OCAudioEndpointVolume {
+  int RegisterControlChangeNotify(IntPtr p);
+  int UnregisterControlChangeNotify(IntPtr p);
+  int GetChannelCount(out uint count);
+  int SetMasterVolumeLevel(float level, ref Guid ctx);
+  int SetMasterVolumeLevelScalar(float level, ref Guid ctx);
+  int GetMasterVolumeLevel(out float level);
+  int GetMasterVolumeLevelScalar(out float level);
+  int SetChannelVolumeLevel(uint ch, float level, ref Guid ctx);
+  int SetChannelVolumeLevelScalar(uint ch, float level, ref Guid ctx);
+  int GetChannelVolumeLevel(uint ch, out float level);
+  int GetChannelVolumeLevelScalar(uint ch, out float level);
+  int SetMute([MarshalAs(UnmanagedType.Bool)] bool mute, ref Guid ctx);
+  int GetMute([MarshalAs(UnmanagedType.Bool)] out bool mute);
+  int GetVolumeRange(out uint min, out uint max, out float inc);
+}
+[Guid("D666063F-1587-4E43-81F1-B948E807363F")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface OCMMDevice {
+  int Activate(ref Guid id, int ctx, IntPtr p, [MarshalAs(UnmanagedType.IUnknown)] out object o);
+  int OpenPropertyStore(int st, IntPtr p, out IntPtr v);
+  int GetId(IntPtr id);
+  int GetState(out int st);
+}
+[Guid("A95664D2-9614-4F35-A746-DE8DB63617E6")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface OCMMDeviceEnumerator {
+  int EnumAudioEndpoints(int flow, int state, ref Guid iid, out IntPtr coll);
+  int GetDefaultAudioEndpoint(int flow, int role, out OCMMDevice dev);
+  int GetDevice(IntPtr id, out OCMMDevice dev);
+}
+[Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+[ComImport, ClassInterface(ClassInterfaceType.None)]
+class OCMMDeviceEnumeratorComObject { }
+
 public class OCSysVol {
-  [StructLayout(LayoutKind.Sequential)]
-  public struct WF {
-    public ushort wFormatTag; public ushort nChannels; public uint nSamplesPerSec;
-    public uint nAvgBytesPerSec; public ushort nBlockAlign; public ushort wBitsPerSample; public ushort cbSize;
+  static OCAudioEndpointVolume Vol(int flow) {
+    try {
+      var e = (OCMMDeviceEnumerator)(new OCMMDeviceEnumeratorComObject());
+      OCMMDevice d = null;
+      e.GetDefaultAudioEndpoint(flow, 1, out d);
+      if (d == null) e.GetDefaultAudioEndpoint(flow, 0, out d);
+      if (d == null) return null;
+      Guid gi = typeof(OCAudioEndpointVolume).GUID;
+      object o = null;
+      if (d.Activate(ref gi, 23, IntPtr.Zero, out o) != 0) return null;
+      return (OCAudioEndpointVolume)o;
+    } catch { return null; }
   }
-  [DllImport("winmm.dll")] public static extern uint waveOutOpen(out IntPtr h, uint dev, ref WF fmt, uint cb, IntPtr c, uint flags);
-  [DllImport("winmm.dll")] public static extern uint waveOutSetVolume(IntPtr h, uint v);
-  [DllImport("winmm.dll")] public static extern uint waveOutClose(IntPtr h);
-  public static uint Set(int pct) {
-    IntPtr h; WF fmt = new WF();
-    fmt.wFormatTag = 1; fmt.nChannels = 2; fmt.nSamplesPerSec = 44100;
-    fmt.wBitsPerSample = 16; fmt.nBlockAlign = 4; fmt.nAvgBytesPerSec = 44100*4;
-    uint rc = waveOutOpen(out h, 0xFFFFFFFF, ref fmt, 0, IntPtr.Zero, 0);
-    if (rc != 0) return rc;
-    uint val = (uint)(65535.0 * pct / 100.0);
-    uint rc2 = waveOutSetVolume(h, val);
-    waveOutClose(h);
-    return rc2;
+  // 回讀端點主音量（%）；失敗回 -1
+  public static float Read(int flow) {
+    try {
+      var v = Vol(flow);
+      if (v == null) return -1f;
+      float lvl; v.GetMasterVolumeLevelScalar(out lvl);
+      return lvl * 100f;
+    } catch { return -1f; }
+  }
+  // 設定端點主音量（%）；回傳 HRESULT
+  public static int Set(int flow, float pct) {
+    try {
+      var v = Vol(flow);
+      if (v == null) return -1;
+      Guid ctx = Guid.Empty;
+      return v.SetMasterVolumeLevelScalar(pct / 100f, ref ctx);
+    } catch { return -2; }
   }
 }
 '@
-$rc = [OCSysVol]::Set(__PCT__)
-Write-Output ("SYSVOL|rc=" + $rc)
+$rc = [OCSysVol]::Set(0, __PCT__)
+Start-Sleep -Milliseconds 400
+$read = [OCSysVol]::Read(0)
+Write-Output ("SYSVOL|rc=" + $rc + "|read=" + $read)
+"""
+
+# ★ 只讀取端點主音量（不寫入）★
+SYSTEM_VOL_GET_PS = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+[Guid("5CDF2C82-841E-4546-9722-0CF74078229A")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface OCAudioEndpointVolume {
+  int RegisterControlChangeNotify(IntPtr p);
+  int UnregisterControlChangeNotify(IntPtr p);
+  int GetChannelCount(out uint count);
+  int SetMasterVolumeLevel(float level, ref Guid ctx);
+  int SetMasterVolumeLevelScalar(float level, ref Guid ctx);
+  int GetMasterVolumeLevel(out float level);
+  int GetMasterVolumeLevelScalar(out float level);
+  int SetChannelVolumeLevel(uint ch, float level, ref Guid ctx);
+  int SetChannelVolumeLevelScalar(uint ch, float level, ref Guid ctx);
+  int GetChannelVolumeLevel(uint ch, out float level);
+  int GetChannelVolumeLevelScalar(uint ch, out float level);
+  int SetMute([MarshalAs(UnmanagedType.Bool)] bool mute, ref Guid ctx);
+  int GetMute([MarshalAs(UnmanagedType.Bool)] out bool mute);
+  int GetVolumeRange(out uint min, out uint max, out float inc);
+}
+[Guid("D666063F-1587-4E43-81F1-B948E807363F")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface OCMMDevice {
+  int Activate(ref Guid id, int ctx, IntPtr p, [MarshalAs(UnmanagedType.IUnknown)] out object o);
+  int OpenPropertyStore(int st, IntPtr p, out IntPtr v);
+  int GetId(IntPtr id);
+  int GetState(out int st);
+}
+[Guid("A95664D2-9614-4F35-A746-DE8DB63617E6")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface OCMMDeviceEnumerator {
+  int EnumAudioEndpoints(int flow, int state, ref Guid iid, out IntPtr coll);
+  int GetDefaultAudioEndpoint(int flow, int role, out OCMMDevice dev);
+  int GetDevice(IntPtr id, out OCMMDevice dev);
+}
+[Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+[ComImport, ClassInterface(ClassInterfaceType.None)]
+class OCMMDeviceEnumeratorComObject { }
+
+public class OCSysVolGet {
+  public static float Read(int flow) {
+    try {
+      var e = (OCMMDeviceEnumerator)(new OCMMDeviceEnumeratorComObject());
+      OCMMDevice d = null;
+      e.GetDefaultAudioEndpoint(flow, 1, out d);
+      if (d == null) e.GetDefaultAudioEndpoint(flow, 0, out d);
+      if (d == null) return -1f;
+      Guid gi = typeof(OCAudioEndpointVolume).GUID;
+      object o = null;
+      if (d.Activate(ref gi, 23, IntPtr.Zero, out o) != 0) return -1f;
+      var v = (OCAudioEndpointVolume)o;
+      float lvl; v.GetMasterVolumeLevelScalar(out lvl);
+      return lvl * 100f;
+    } catch { return -1f; }
+  }
+}
+'@
+$read = [OCSysVolGet]::Read(0)
+Write-Output ("SYSVOLGET|read=" + $read)
 """
 
 
+def _parse_sysvol(out):
+    """從 PowerShell 輸出解析 SYSVOL|rc=<n>|read=<pct>。
+
+    ★ 回傳 (rc, read_pct)；解析不到回 (None, None)。
+    """
+    import re as _re
+    m = _re.search(r"SYSVOL\|rc=(-?\d+)\|read=(-?[\d.]+)",
+                   out or "")
+    if not m:
+        return None, None
+    try:
+        return int(m.group(1)), float(m.group(2))
+    except ValueError:
+        return None, None
+
+
+def audio_get_system_volume():
+    """讀遠端 Windows 的「音訊端點主音量」（0..100）。回傳 (ok, pct_or_message)。"""
+    try:
+        if TRANSPORT == "ssh":
+            out = ssh_run("__PS__" + SYSTEM_VOL_GET_PS, timeout=90)
+        else:
+            out = run_ps(SYSTEM_VOL_GET_PS, timeout=90)
+    except Exception as e:  # noqa: BLE001
+        return False, str(e)
+    import re as _re
+    m = _re.search(r"SYSVOLGET\|read=(-?[\d.]+)", out or "")
+    if not m:
+        return False, (out or "").strip()[:120] or "unknown"
+    try:
+        pct = float(m.group(1))
+    except ValueError:
+        return False, "bad pct"
+    if pct < 0:
+        return False, "no endpoint"
+    return True, pct
+
+
 def audio_set_system_volume(pct):
-    """設定遠端 Windows 的「系統輸出音量」（0..100）。
+    """設定遠端 Windows 的「音訊端點主音量」（0..100）。
 
     ★ MediaPlayer.Volume（應用音量）與這個（系統主音量）是相乘的：
       實際響度 ≈ 應用音量 × 系統音量
     → 拉桿只管前者；後者太低時就會「100% 也沒比較大聲」。
+
+    ★ 一定要「寫入後回讀」確認：
+      waveOut 路徑就是因為只看 rc=0 而誤報成功（實際沒變）。
+      現在以回讀值為準：回讀與目標差 >2% → 視為失敗。
 
     回傳 (ok, message)。
     """
@@ -2091,9 +2471,17 @@ def audio_set_system_volume(pct):
             out = run_ps(ps, timeout=90)
     except Exception as e:  # noqa: BLE001
         return False, str(e)
-    ok = "SYSVOL|rc=0" in (out or "")
-    return ok, ("system_volume=%d%%" % pct if ok else
-                ((out or "").strip()[:120] or "unknown"))
+    rc, read_pct = _parse_sysvol(out)
+    if rc is None:
+        return False, (out or "").strip()[:160] or "unknown"
+    if rc != 0:
+        return False, "SetMasterVolumeLevelScalar rc=%d" % rc
+    if read_pct is None or read_pct < 0:
+        return False, "readback failed"
+    if abs(read_pct - pct) > 2:
+        # ★ 寫入沒有生效 → 不要報成功
+        return False, ("set %d%% but readback=%.0f%%" % (pct, read_pct))
+    return True, "system_volume=%.0f%%" % read_pct
 
 
 def _remote_audio_reset(stop_path=None, volume=None):
@@ -3840,6 +4228,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 ok, msg = audio_set_system_volume(pct)
                 self._send(200 if ok else 500,
                            json.dumps({"ok": ok, "message": msg},
+                                      ensure_ascii=False),
+                           "application/json")
+            elif path == "/audio/system-volume/get":
+                # ★ 讀取（不寫入）音訊端點主音量。
+                #   「拉桿 100% 卻沒比較大聲」時，這個值會直接顯示真正的瓶頸。
+                ok, val = audio_get_system_volume()
+                self._send(200 if ok else 500,
+                           json.dumps({"ok": ok,
+                                       "pct": val if ok else None,
+                                       "message": ("system_volume=%.0f%%" % val)
+                                       if ok else str(val)},
                                       ensure_ascii=False),
                            "application/json")
             elif path == "/audio/broadcast":
