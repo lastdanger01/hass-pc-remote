@@ -2668,6 +2668,45 @@ def _remote_cleanup_play_scripts():
         sys.stderr.write("[pc-remote] cleanup play scripts failed: %s\n" % e)
 
 
+def _remote_file_size(remote_path):
+    """取遠端檔案大小（bytes）。不存在回傳 None。
+
+    ★ smb 通道走 `smbclient ls` → 只要 ~0.05 秒（atexec 要 3.5 秒，
+      而 atexec 每次都會喚醒 Defender → 風扇）。
+    ★ ssh 通道走 -EncodedCommand 的 Get-Item。
+    """
+    rp = remote_path.replace(chr(92), "/")
+    if len(rp) > 1 and rp[1] == ":":
+        rp = rp[2:]
+    rp = rp.lstrip("/")
+    if TRANSPORT == "ssh":
+        ps = ("$f=Get-Item -LiteralPath '%s' -ErrorAction SilentlyContinue; "
+              "if($f){ Write-Output ('SIZE=' + $f.Length) }" % remote_path)
+        out = ssh_run("__PS__" + ps)
+        for line in (out or "").splitlines():
+            if line.startswith("SIZE="):
+                try:
+                    return int(line[5:].strip())
+                except ValueError:
+                    return None
+        return None
+    try:
+        p = subprocess.run(
+            ["smbclient", f"//{WIN_IP}/C$", "-U", f"{WIN_USER}%{WIN_PASS}",
+             "-c", f'ls "{rp}"'],
+            capture_output=True, timeout=60)
+        out = (p.stdout or b"").decode("utf-8", errors="replace")
+    except (subprocess.SubprocessError, OSError):
+        return None
+    # smbclient ls 輸出：  <size>  <date>  <name>
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[0].isdigit():
+            if parts[-1].lower() == rp.split("/")[-1].lower():
+                return int(parts[0])
+    return None
+
+
 def _fetch_media_to_remote(url, uniq):
     """把音檔抓下來、推到遠端 Windows。回傳遠端路徑或 None。
 
@@ -2685,8 +2724,29 @@ def _fetch_media_to_remote(url, uniq):
     ★ 檔名用 ASCII（.mp3）→ 避開 Big5 編碼與 scp 路徑的問題。
     """
     # 1) 抓下來
-    local_media = _tmp("oc_media_%s.mp3" % uniq)
+    # ★★★ 檔名用「URL 的 hash」而不是隨機 uniq（2026-12-17 修正）★★★
+    #   原因：每次播放都用隨機名 → 遠端每次都多一個「全新檔案」
+    #   → Windows Defender 必須把這個 12MB mp3 從頭掃一次
+    #   → ★ 風扇暴衝、Defender 佔 CPU（實測 .79 19:46 廣播測試時飆到最高）
+    #   改成「同一個 URL → 同一個遠端檔名」→
+    #     Defender 掃過一次就有快取 → 第二次播同一首不再重掃。
+    #   ★ uniq 仍保留（給播放器腳本本身用），但音檔檔名改用 hash。
+    media_key = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+    remote_media = os.path.join(REMOTE_TEMP, "oc_media_%s.mp3" % media_key)
+    local_media = _tmp("oc_media_%s.mp3" % media_key)
     headers = {}
+    # ★★★ 先問遠端「已經有了嗎」→ 有就直接重用，★ 完全不下載、不上傳 ★★★
+    #   這是省掉 Defender 重掃 12MB 的關鍵：
+    #   HA 的 TTS media-source 帶 cache=true → 同一段話永遠是同一個 URL
+    #   → 同一個 hash → 遠端同一個檔 → 第二次之後 0 下載、0 新檔、Defender 不動。
+    try:
+        _sz = _remote_file_size(remote_media)
+        if _sz and _sz > 100_000:
+            sys.stderr.write(
+                "[pc-remote] 音檔已在遠端（重用 %s bytes，Defender 不需重掃）\n" % _sz)
+            return remote_media
+    except Exception:  # noqa: BLE001
+        pass
     # ★★ 一定要把 URL 重新 percent-encode ★★
     #   原因（實測 2026-12-16）：HA 端把整個音檔 URL 當成 query 參數傳給
     #   /audio/play?url=...，而 urllib.parse.parse_qs 會把 %E8%8E%AB 解回
@@ -2717,8 +2777,7 @@ def _fetch_media_to_remote(url, uniq):
         except OSError:
             pass
         return None
-    # 2) 推到遠端
-    remote_media = os.path.join(REMOTE_TEMP, "oc_media_%s.mp3" % uniq)
+    # 2) 推到遠端（用 hash 檔名 → 同一首歌共用同一個檔 → Defender 有快取 → 不重掃）
     try:
         if TRANSPORT == "ssh":
             up = ssh_put(local_media, remote_media.replace("\\", "/"), timeout=180)

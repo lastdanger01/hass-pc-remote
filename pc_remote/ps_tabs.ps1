@@ -1,7 +1,14 @@
 $ErrorActionPreference='SilentlyContinue'
 $out = New-Object System.Collections.ArrayList
 
-Add-Type @'
+# ★★★★★ 2026-12-17 修正：不要每次執行都叫 csc.exe 編譯 ★★★★★
+#   原因：Add-Type 帶原始碼 → PowerShell 會啟動 csc.exe 編譯一份新的 DLL
+#     → 每次都是「新產生的 .dll」→ Windows Defender 必須即時掃描
+#     → MsMpEng 佔 CPU、風扇暴衝（.79 上每 ~2 分鐘跑一次 → 風扇不時嗡嗡）
+#   修法：★ 編譯一次存成固定檔名的 DLL，之後只用 Add-Type -Path 載入 ★
+#     → 載入既有 DLL 完全不會啟動 csc.exe → Defender 不動 → 風扇安靜
+#   （檔名固定 → Defender 掃過一次就有快取）
+$tbSrc = @'
 using System;
 using System.Text;
 using System.Runtime.InteropServices;
@@ -15,6 +22,24 @@ public class TB {
  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
 }
 '@
+$tbDll = Join-Path $env:TEMP 'oc_tb.dll'
+$tbOk = $false
+if(Test-Path $tbDll){
+  # 已有編譯好的 DLL → 直接載入（★ 不會啟動 csc.exe ★）
+  try{ Add-Type -Path $tbDll -ErrorAction Stop; $tbOk = $true }catch{}
+}
+if(-not $tbOk){
+  # 沒有 → 編譯一次並存檔（下次就會走上面那條路徑）
+  try{
+    Add-Type -TypeDefinition $tbSrc -OutputAssembly $tbDll -OutputType Library -ErrorAction Stop
+    Add-Type -Path $tbDll -ErrorAction Stop
+    $tbOk = $true
+  }catch{
+    # 編譯/存檔失敗（例：檔案被鎖）→ 退回記憶體編譯（功能不受影響，只是慢）
+    try{ Add-Type -TypeDefinition $tbSrc -ErrorAction Stop; $tbOk = $true }catch{}
+  }
+}
+if(-not $tbOk){ Write-Output 'ERR|TB compile failed'; exit 1 }
 
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
