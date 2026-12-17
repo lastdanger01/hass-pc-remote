@@ -253,6 +253,34 @@ class PcRemoteCoordinator(DataUpdateCoordinator):
             _LOGGER.error("設定遠端音量失敗: %s", err)
             return False
 
+    async def async_audio_set_system_volume(self, pct: float) -> tuple[bool, str]:
+        """設定遠端 Windows 的「音訊端點主音量」（0..100）。
+
+        ★ 這是「應用音量」之外的那一層：
+          實際響度 ≈ 應用音量 × 系統主音量
+          → 主音量只有 26% 時，拉桿拉到 100% 聽起來一樣小。
+        ★ daemon 端已改用 CoreAudio（waveOut 是假成功）。
+        """
+        try:
+            data = await self._async_fetch_json(
+                "/audio/system-volume", pct=str(float(pct)))
+            return bool(data.get("ok")), str(data.get("message") or "")
+        except UpdateFailed as err:
+            _LOGGER.error("設定系統主音量失敗: %s", err)
+            return False, str(err)
+
+    async def async_audio_get_system_volume(self) -> float | None:
+        """讀回遠端 Windows 的音訊端點主音量（%）；讀不到回 None。"""
+        try:
+            data = await self._async_fetch_json("/audio/system-volume/get")
+            if not data.get("ok"):
+                return None
+            pct = data.get("pct")
+            return float(pct) if pct is not None else None
+        except UpdateFailed as err:
+            _LOGGER.debug("讀取系統主音量失敗: %s", err)
+            return None
+
     async def async_audio_pause(self, paused: bool = True) -> bool:
         """暫停／繼續遠端播放。
 

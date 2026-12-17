@@ -103,3 +103,26 @@ wake:
         傳入第二台的代碼（例如 238）則喚醒第二台。
       required: false
       type: string
+
+set_system_volume:
+  name: 設定系統主音量
+  description: >-
+    設定遠端 Windows 的「音訊端點主音量」（0～100）。
+    ★ 這是應用程式音量之外的那一層：
+      實際響度 ≈ 應用音量 × 系統主音量。
+      主音量被壓低時（例如只有 26%），把音量拉桿拉到 100% 聽起來一樣小，
+      必須用這個服務把系統主音量拉高才會真的變大聲。
+  fields:
+    pct:
+      name: 百分比
+      description: 系統主音量 0～100。
+      required: true
+      type: number
+      example: 100
+    instance:
+      name: 實例
+      description: >-
+        要作用哪一台。留空 = 第一台。
+        傳入第二台的代碼（例如 238）則作用在第二台。
+      required: false
+      type: string

@@ -71,6 +71,12 @@ SCHEMA_INSTANCE = vol.Schema({
     vol.Optional(CONF_INSTANCE, default=""): str,
 })
 
+# ★ 系統主音量用的 schema ★
+SCHEMA_SYSTEM_VOLUME = vol.Schema({
+    vol.Required("pct"): vol.Coerce(float),
+    vol.Optional(CONF_INSTANCE, default=""): str,
+})
+
 def _pick_coordinators(hass: HomeAssistant, call: ServiceCall):
     """挑出要作用的 coordinator。
 
@@ -113,6 +119,10 @@ async def async_setup(hass: HomeAssistant) -> bool:
     hass.services.async_register(
         DOMAIN, "wake", _async_wake, schema=SCHEMA_INSTANCE,
     )
+    hass.services.async_register(
+        DOMAIN, "set_system_volume", _async_set_system_volume,
+        schema=SCHEMA_SYSTEM_VOLUME,
+    )
     return True
 
 
@@ -133,6 +143,26 @@ async def _async_wake(call: ServiceCall) -> None:
         else:
             _LOGGER.error("喚醒 %s 失敗：%s",
                           coordinator.instance or "第一台", msg)
+
+
+async def _async_set_system_volume(call: ServiceCall) -> None:
+    """設定遠端 Windows 的「音訊端點主音量」（0..100）。
+
+    ★ 這是「應用音量」之外的那一層：
+      實際響度 ≈ 應用音量 × 系統主音量
+      → 主音量被壓住時，拉桿拉到 100% 聽起來一樣小。
+    ★ daemon 端用 CoreAudio（IAudioEndpointVolume），不是 waveOut
+      （waveOut 會回 rc=0 但實際沒作用）。
+    """
+    hass = call.hass
+    pct = float(call.data.get("pct"))
+    for coordinator in _pick_coordinators(hass, call):
+        ok, msg = await coordinator.async_audio_set_system_volume(pct)
+        label = coordinator.instance or "第一台"
+        if ok:
+            _LOGGER.info("已設定 %s 的系統主音量：%s", label, msg)
+        else:
+            _LOGGER.error("設定 %s 的系統主音量失敗：%s", label, msg)
 
 
 async def _async_refresh(call: ServiceCall) -> None:
