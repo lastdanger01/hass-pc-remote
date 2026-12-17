@@ -21,7 +21,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from homeassistant.components.media_player import (
@@ -104,6 +104,23 @@ class PcSpeakerMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
         self._position: int | None = None
         self._duration: int | None = None
         self._paused = False
+        # ★★★ media_position_updated_at（進度條會動的關鍵）★★★
+        #   HA 前端 hui-media-control-card 的算式是：
+        #     progress = f(stateObj) / media_duration
+        #   而 f() 會做「本機插值」：
+        #     let t = media_position;
+        #     if (state === "playing")
+        #        t += (Date.now() - new Date(media_position_updated_at)) / 1000;
+        #   → 少了 media_position_updated_at 這個屬性時：
+        #     new Date(undefined) → NaN → t 變成 NaN
+        #     → progress = NaN → 進度條的 aria-valuenow="NaN"
+        #     → 條完全不動（而且畫面上看不出任何錯誤，只有「不動」）。
+        #   ★ 症狀：media_position / media_duration 都有值、狀態是 playing，
+        #     但進度條就是不會前進。
+        #   ★ 修法：每次更新 position 的同時，把「這個 position 是幾點量的」
+        #     一起寫進屬性（寫 _attr_ 這個名字是 HA Core 的正式接口，
+        #     它會自動清掉 cached_property 的快取並放進 state attributes）。
+        self._attr_media_position_updated_at: datetime | None = None
 
     # ---------- 狀態 ----------
 
@@ -151,6 +168,23 @@ class PcSpeakerMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
         """總長度（秒）→ HA 卡片畫進度條的總長。"""
         return self._duration
 
+    @property
+    def media_position_updated_at(self) -> datetime | None:
+        """這個 media_position 是什麼時候量到的 → 前端用來做本機插值。
+
+        ★ 少了這個屬性，前端算出的進度會是 NaN → 進度條不動。
+          （詳細說明見 __init__ 裡 _attr_media_position_updated_at 的註解。）
+        ★ 必須是「有時區的 datetime」（aware），
+          HA Core 會把它序列化成 ISO 字串給前端。
+        """
+        return self._attr_media_position_updated_at
+
+    def _stamp_position(self) -> None:
+        """記錄「現在這個 position 是剛剛量的」。"""
+        # ★ 寫 _attr_ 這個名字 → HA Core 的 CachedProperties 會自動
+        #   清掉 media_position_updated_at 的快取 → 屬性值會更新。
+        self._attr_media_position_updated_at = datetime.now(timezone.utc)
+
 
     # ---------- 控制 ----------
 
@@ -184,6 +218,7 @@ class PcSpeakerMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
             self._media_title = None
             self._position = None
             self._duration = None
+            self._attr_media_position_updated_at = None
         self.async_write_ha_state()
 
     async def async_refresh_progress(self) -> None:
@@ -212,6 +247,8 @@ class PcSpeakerMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
         dur = data.get("duration")
         if pos is not None:
             self._position = int(pos)
+            # ★ 每次重新量到 position → 記錄量測時間（前端靠它做本機插值）
+            self._stamp_position()
         if dur is not None:
             self._duration = int(dur)
         self._paused = bool(data.get("paused"))
@@ -224,6 +261,7 @@ class PcSpeakerMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
             self._media_title = None
             self._position = None
             self._duration = None
+            self._attr_media_position_updated_at = None
             self.async_write_ha_state()
             return
         else:
@@ -337,6 +375,9 @@ class PcSpeakerMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
         if ok:
             self._state = MediaPlayerState.PAUSED
             self._paused = True
+            # ★ 暫停時前端不會插值（只有 playing 才會），
+            #   但仍要更新時間戳 → 繼續播放時不會跳一大段。
+            self._stamp_position()
         self.async_write_ha_state()
 
     async def async_media_play(self) -> None:
@@ -345,6 +386,11 @@ class PcSpeakerMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
         if ok:
             self._state = MediaPlayerState.PLAYING
             self._paused = False
+            # ★ 繼續播放 → 重置時間戳。
+            #   否則前端會拿「暫停前量的 position」加上「暫停期間的時間」
+            #   → 進度條瞬間往前跳一大段（看起來像壞掉）。
+            #   （2 秒後的定時輪詢會把真的 position 覆蓋回來。）
+            self._stamp_position()
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
@@ -363,6 +409,7 @@ class PcSpeakerMediaPlayer(CoordinatorEntity, MediaPlayerEntity):
         self._media_title = None
         self._position = None
         self._duration = None
+        self._attr_media_position_updated_at = None
         self._paused = False
         self.async_write_ha_state()
 
