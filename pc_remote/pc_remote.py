@@ -3847,6 +3847,9 @@ _STUDY_DEFAULTS = {
     # ★ speak_interval：發聲頻率（單位：秒）→ 兩次提醒之間最短間隔。
     #   空字串代表「沒指定」→ 往下走相容邏輯（見 load_config）。
     "speak_interval": os.environ.get("PC_STUDY_GUARD_SPEAK_INTERVAL", ""),
+    # ★ close_non_study：嚴苛模式 → 判定非學業時，除了發聲還「直接關閉該分頁」。
+    #   預設 off → 一般監控只有聲音，關閉分頁是使用者另外開啟的開關。
+    "close_non_study": os.environ.get("PC_STUDY_GUARD_CLOSE_NON_STUDY", "off"),
     "extra_study": os.environ.get("PC_STUDY_GUARD_EXTRA_STUDY", ""),
     "extra_non_study": os.environ.get("PC_STUDY_GUARD_EXTRA_NON_STUDY", ""),
 }
@@ -3935,6 +3938,18 @@ def study_guard_load_config() -> dict:
         _si = 60.0
     # 最小 1 秒 → 0 或負數會變成「無限速轟炸」
     out["speak_interval"] = max(1.0, _si)
+
+    # ★ close_non_study（嚴苛模式）：開啟 → 非學業時發聲 + 直接關閉該分頁。
+    #   優先序：設定檔 > 環境變數 > 預設 off。
+    #   ★ 設定檔優先的理由同 speak_interval：環境變數只是啟動初始值，
+    #     使用者可在 HA 端隨時改 → 設定檔是執行期最新狀態。
+    _cns = None
+    if "close_non_study" in file_keys:
+        _cns = _truthy(data.get("close_non_study"))
+    if _cns is None:
+        env_cns = str(_STUDY_DEFAULTS.get("close_non_study") or "").strip()
+        _cns = _truthy(env_cns) if env_cns else False
+    out["close_non_study"] = bool(_cns)
     for key, default in (("quiet_start", 23), ("quiet_end", 7)):
         try:
             out[key] = int(float(cfg.get(key)))
@@ -4053,6 +4068,42 @@ def _study_guard_state():
     return obj
 
 
+def _close_current_non_study_tab(data, title, url):
+    """嚴苛模式：關閉「目前被判非學業」的那個分頁。
+
+    回傳 (closed, message, info)。
+
+    ★ 為什麼要用 index 而不是標題：
+      標題可能被網站改寫（實測 YouTube 把「琅琊榜」改寫成「琉珀榜」），
+      也可能多個同名分頁 → 用 index 才不會關錯頁。
+      index 與 chrome_state() 回傳的 tabs 順序一致
+      → 也與 ps_close_tab.ps1 用的視窗選擇規則一致。
+
+    ★ 安全考量：
+      - 找不到對應分頁 → 不動手（寧可不要關，也不要關錯）。
+      - 關閉的是「被判非學業的那一頁」→ 學業頁、使用者其他頁都不受影響。
+    """
+    tabs = data.get("tabs") or []
+    if not tabs:
+        return False, "no tabs to close", {}
+    # 找出「目前分頁」在清單中的 index
+    index = None
+    for i, t in enumerate(tabs):
+        if t.get("selected"):
+            index = i
+            break
+    if index is None:
+        # 沒有 selected 標記 → 用標題+網址比對第一個相符的
+        for i, t in enumerate(tabs):
+            if (t.get("title") or "") == title and (t.get("url") or "") == url:
+                index = i
+                break
+    if index is None:
+        return False, "cannot locate current tab index", {"tab_count": len(tabs)}
+    ok, msg, cinfo = close_chrome_tab(title, mode="exact", index=index)
+    return ok, msg, cinfo
+
+
 def study_guard_check(force=False):
     """檢查目前的 Chrome 分頁 → 必要時提醒。
 
@@ -4134,8 +4185,22 @@ def study_guard_check(force=False):
     _STUDY_STATE["skipped"] = ""
     sys.stderr.write("[pc-remote] study guard: 提醒一次（非學業：%s / %s）\n"
                      % (title[:60], rule))
-    return True, "已提醒", {"status": verdict, "rule": rule,
-                            "message": message}
+
+    # ── 7) 嚴苛模式：直接關閉該分頁 ──
+    #   ★ 只有「嚴苛監控」開關開啟時才做；一般監控只有聲音。
+    #   ★ 預設 off → 不會誤關使用者正在看的頁。
+    info = {"status": verdict, "rule": rule, "message": message}
+    if cfg.get("close_non_study"):
+        closed, close_msg, close_info = _close_current_non_study_tab(
+            data, title, url)
+        info["closed_tab"] = closed
+        info["close_message"] = close_msg
+        if close_info:
+            info["close_info"] = close_info
+        _STUDY_STATE["closed_tab"] = closed
+        sys.stderr.write("[pc-remote] study guard: 嚴苛模式關閉分頁 %s（%s）\n"
+                         % ("OK" if closed else "失敗", close_msg))
+    return True, "已提醒", info
 
 
 def _study_guard_loop():
@@ -4172,6 +4237,7 @@ def study_guard_status():
         "message": cfg.get("message", ""),
         "volume": cfg.get("volume"),
         "speak_interval": cfg.get("speak_interval", 60),
+        "close_non_study": bool(cfg.get("close_non_study")),
         "config_file": STUDY_GUARD_CONFIG_FILE,
         "current_tab_title": title,
         "current_tab_url": url,
@@ -4202,10 +4268,274 @@ def study_guard_state_brief():
         "volume": cfg.get("volume"),
         # ★ speak_interval：發聲頻率（秒）→ 兩次提醒之間的最短間隔。
         "speak_interval": cfg.get("speak_interval", 60),
+        # ★ close_non_study：嚴苛模式（發聲 + 直接關閉該分頁）。
+        "close_non_study": bool(cfg.get("close_non_study")),
         "config_file": STUDY_GUARD_CONFIG_FILE,
         "warn_count": int(_STUDY_STATE.get("warn_count") or 0),
         "last_warn_ts": float(_STUDY_STATE.get("last_warn_ts") or 0.0),
     }
+
+
+# =============================================================================
+# 藍牙開關（Windows 端）
+#
+# ★★★ 實測結論（2026-12-19，.238）★★★ 走過三條路才找到對的那條：
+#
+#  1) Set-PnpDevice / Enable-PnpDevice / Disable-PnpDevice
+#     → HRESULT 0x80041001（WMI 一般失敗）。讀沒問題、只有寫失敗。
+#     原因：走 WMI provider 的寫入路徑，session 0 的非互動工作階段會被
+#     權限檢查擋掉。
+#
+#  2) pnputil /enable-device、pnputil /disable-device
+#     → 指令本身成功（且 $LASTEXITCODE 永遠是 0，不能拿來判成敗）。
+#     ★ 但「停用」會被 Windows 擋下，訊息是
+#       「需將系統重新開機以完成設定作業!」
+#       → 停用要等重開機才生效 → 不能當即時開關。
+#     ★ 「啟用」則可以立即生效。
+#     → 所以 pnputil 只能當「開啟」用的後備手段。
+#
+#  3) ★ WinRT：[Windows.Devices.Radios.Radio]::SetStateAsync() ★
+#     → 這就是 Windows 設定面板 →「藍牙」開關背後用的 API。
+#     → 實測 off → on 立刻生效，不需要重開機。★ 這是正解。
+#     ★ 注意兩個坑：
+#       a) PowerShell 5.1 要用 AsTask + MakeGenericMethod 才有辦法 await
+#          IAsyncOperation；IAsyncAction（SetStateAsync 的回傳）則是
+#          「就算 await 拋錯，操作其實已經生效」。
+#          → 所以 ★ 不要 await，直接送出後輪詢狀態。
+#       b) 狀態翻轉要 1～3 秒 → 送出後輪詢回讀，不要 sleep 固定秒數就當完成。
+#
+# ★ 怎麼找到「真正的 radio」：
+#   WinRT GetRadiosAsync() 會同時回傳 Bluetooth 與 WiFi radio
+#   → 只取 Kind = Bluetooth 的那個。
+#   PnP 層 Get-PnpDevice -Class Bluetooth 會回傳一大堆東西：
+#     - Microsoft Bluetooth Enumerator / LE Enumerator（軟體介面，沒有 USB 前綴）
+#     - BTHENUM\...（已配對的裝置，例如耳機 M62）
+#     - USB\VID_xxxx&PID_yyyy\... ← ★ 只有這個才是實體 radio 控制器
+#   而且同一台機器上可能同時存在「舊的幻影 radio」與「現在的 radio」
+#   （.238 實測：USB\VID_05AC&PID_828D\6&... 是 CM_PROB_PHANTOM/Present=False，
+#     USB\VID_05AC&PID_828D\7&... 才是 Present=True 的真的那個）
+#   → 篩選條件：InstanceId -like 'USB\*' **且** Present -eq $true
+#
+# ★ 讀狀態的判斷（WinRT 優先，PnP 後備）：
+#   WinRT RadioState.On  → 開啟
+#   WinRT RadioState.Off → 關閉
+#   WinRT 不可用（舊系統／沒權限）→ 退回 PnP：
+#     Problem = CM_PROB_NONE 且 Status = OK → 開啟
+#     Problem = CM_PROB_DISABLED            → 關閉
+#     Problem = CM_PROB_PHANTOM / Present=False → 這台機器沒有藍牙硬體
+#
+# ★ 輸出用 ASCII 標記行（BTRADIO|...）→ 避開中文編碼問題，
+#   也跟既有的 SYSVOLGET| 解析風格一致。
+BLUETOOTH_HELPER_PS = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$ProgressPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime | Out-Null
+[Windows.Devices.Radios.Radio,Windows.Devices.Radios,ContentType=WindowsRuntime] | Out-Null
+function Oc-AwaitOp($op, $resultType) {
+    $m = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
+        $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+    } | Select-Object -First 1
+    if (-not $m) { return $null }
+    $task = $m.MakeGenericMethod($resultType).Invoke($null, @($op))
+    $task.Wait(20000) | Out-Null
+    $task.Result
+}
+function Oc-BtRadios {
+    try {
+        $op = [Windows.Devices.Radios.Radio]::GetRadiosAsync()
+        $t = [System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]]
+        $all = Oc-AwaitOp $op $t
+        if (-not $all) { return @() }
+        return @($all | Where-Object { $_.Kind -eq [Windows.Devices.Radios.RadioKind]::Bluetooth })
+    } catch { return @() }
+}
+function Oc-BtState {
+    $r = @(Oc-BtRadios)
+    if ($r.Count -eq 0) { return 'unknown' }
+    $s = $r[0].State
+    if ($s -eq [Windows.Devices.Radios.RadioState]::On) { return 'on' }
+    if ($s -eq [Windows.Devices.Radios.RadioState]::Off) { return 'off' }
+    return 'unknown'
+}
+"""
+
+BLUETOOTH_STATE_PS = BLUETOOTH_HELPER_PS + r"""
+$state = Oc-BtState
+$name = ''
+$bt = @(Oc-BtRadios)
+if ($bt.Count -gt 0) { $name = $bt[0].Name }
+$id = ''
+$live = @(Get-PnpDevice -Class Bluetooth -ErrorAction SilentlyContinue |
+    Where-Object { $_.InstanceId -like 'USB\*' -and $_.Present -eq $true })
+if ($live.Count -gt 0) { $id = $live[0].InstanceId }
+# ★ WinRT 不可用（unknown）→ 退回 PnP 判斷
+if ($state -eq 'unknown') {
+    if ($live.Count -gt 0) {
+        $p = $live[0].Problem
+        if ($p -eq 'CM_PROB_NONE' -and $live[0].Status -eq 'OK') { $state = 'on' }
+        elseif ($p -eq 'CM_PROB_DISABLED') { $state = 'off' }
+        else { $state = 'no_radio' }
+    } else {
+        $state = 'no_radio'
+    }
+}
+$present = 0
+if ($state -eq 'on' -or $state -eq 'off') { $present = 1 }
+$en = 0
+if ($state -eq 'on') { $en = 1 }
+'BTRADIO|present={0}|enabled={1}|state={2}|name={3}|instanceid={4}' -f
+    $present, $en, $state, $name, $id
+"""
+
+# ★ 切換：__WANT__ 會被換成 on / off。
+#
+# ★ 流程（實測 .238）：
+#   1. 讀目前狀態（WinRT）
+#   2. 已經是目標狀態 → 直接回 rc=0（冪等，不重複送）
+#   3. 否則呼叫 SetStateAsync(target)
+#      ★ 不要 await（await 會拋錯，但操作其實已經生效）
+#      ★ 用 $act = ... 持有參考，避免被 GC 掉
+#   4. 輪詢回讀狀態（最多 ~16 秒）→ 翻轉成目標狀態就算成功
+#   5. WinRT 不可用 → 回 rc=2（沒有 radio）
+#
+# ★ 輸出：rc=0 成功 / rc=1 狀態沒變 / rc=2 沒有 radio / rc=3 其他錯誤
+#   msg 用 base64 帶回來 → 避開中文編碼問題。
+BLUETOOTH_SET_PS = BLUETOOTH_HELPER_PS + r"""
+$want = '__WANT__'
+$cur = Oc-BtState
+if ($cur -eq $want) {
+    $en = 0
+    if ($cur -eq 'on') { $en = 1 }
+    'BTRADIO|rc=0|enabled={0}|state={1}|msgb64=' -f $en, $cur
+} else {
+    $bt = @(Oc-BtRadios)
+    if ($bt.Count -eq 0) {
+        'BTRADIO|rc=2|enabled=0|state=no_radio|msgb64='
+    } else {
+        $target = if ($want -eq 'on') {
+            [Windows.Devices.Radios.RadioState]::On
+        } else {
+            [Windows.Devices.Radios.RadioState]::Off
+        }
+        $err = ''
+        try {
+            $act = $bt[0].SetStateAsync($target)
+            # ★ 刻意不 await（await 會拋錯，但操作其實已經生效）
+        } catch { $err = $_.Exception.Message }
+        # ★ 輪詢回讀：狀態翻轉要 1～3 秒
+        $st = $cur
+        $ok = $false
+        for ($i = 0; $i -lt 8; $i++) {
+            Start-Sleep -Seconds 2
+            $st = Oc-BtState
+            if ($st -eq $want) { $ok = $true; break }
+        }
+        $rc = 0
+        if (-not $ok) { $rc = 1 }
+        $en = 0
+        if ($st -eq 'on') { $en = 1 }
+        $b = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($err))
+        'BTRADIO|rc={0}|enabled={1}|state={2}|msgb64={3}' -f $rc, $en, $st, $b
+    }
+}
+"""
+
+# ★ 狀態快取：HA 的 command_line switch 會定期輪詢 state。
+#   每次輪詢都跑一次遠端 PowerShell（session 0）→ 太頻繁會有負載，
+#   也會在桌面上閃隱藏視窗（.79 實測過的問題）。
+#   → 快取 TTL 30 秒；切換成功後主動失效（讓下一次輪詢立刻回新狀態）。
+_BT_CACHE = {"data": None, "ts": 0.0}
+_BT_CACHE_TTL = 30.0
+
+
+def bluetooth_state(force=False):
+    """讀遠端 Windows 的藍牙 radio 狀態。
+
+    回傳 dict：
+      {"ok": bool, "present": bool, "enabled": bool, "name": str,
+       "instance_id": str, "message": str}
+      ★ present=False → 這台機器沒有可用的藍牙 radio（硬體不存在）。
+    """
+    now = time.time()
+    if (not force and _BT_CACHE["data"]
+            and now - _BT_CACHE["ts"] < _BT_CACHE_TTL):
+        return dict(_BT_CACHE["data"])
+
+    out = ""
+    try:
+        if TRANSPORT == "ssh":
+            out = ssh_run("__PS__" + BLUETOOTH_STATE_PS, timeout=90)
+        else:
+            out = run_ps(BLUETOOTH_STATE_PS, timeout=90)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "present": False, "enabled": False,
+                "name": "", "instance_id": "", "message": str(e)}
+
+    m = re.search(r"BTRADIO\|present=([01])\|enabled=([01])\|state=([^|]*)\|"
+                  r"name=([^|]*)\|instanceid=([^|]*)", out or "")
+    if not m:
+        return {"ok": False, "present": False, "enabled": False,
+                "name": "", "instance_id": "",
+                "message": (out or "").strip()[:160] or "no state"}
+    state = m.group(3).strip()
+    data = {
+        "ok": True,
+        "present": m.group(1) == "1",
+        "enabled": m.group(2) == "1",
+        "state": state,
+        "name": m.group(4).strip(),
+        "instance_id": m.group(5).strip(),
+        "message": "" if state != "no_radio" else "no bluetooth radio",
+    }
+    _BT_CACHE["data"] = dict(data)
+    _BT_CACHE["ts"] = now
+    return data
+
+
+def bluetooth_set(enable):
+    """開／關遠端 Windows 的藍牙 radio。回傳 (ok, message)。
+
+    ★ 一定回讀驗證：指令回成功不代表狀態真的改變
+      （實測：pnputil 的 exit code 永遠是 0，狀態要 1～15 秒才翻轉）。
+    ★ 走 WinRT SetStateAsync（Windows 設定面板背後的 API）→ 不需重開機。
+    """
+    want = "on" if enable else "off"
+    ps = BLUETOOTH_SET_PS.replace("__WANT__", want)
+    out = ""
+    try:
+        if TRANSPORT == "ssh":
+            out = ssh_run("__PS__" + ps, timeout=180)
+        else:
+            out = run_ps(ps, timeout=180)
+    except Exception as e:  # noqa: BLE001
+        return False, str(e)
+
+    m = re.search(r"BTRADIO\|rc=(\d+)\|enabled=([01])\|", out or "")
+    if not m:
+        return False, (out or "").strip()[:160] or "no result"
+    rc = int(m.group(1))
+    enabled = m.group(2) == "1"
+    # ★ 把 pnputil 的原始訊息解出來（中文）→ 失敗時才知道原因。
+    msg = ""
+    mb = re.search(r"msgb64=([A-Za-z0-9+/=]*)", out or "")
+    if mb and mb.group(1):
+        try:
+            msg = base64.b64decode(mb.group(1)).decode("utf-8", "replace").strip()
+        except Exception:  # noqa: BLE001
+            msg = ""
+    if rc == 2:
+        return False, "no bluetooth radio on this machine"
+    if rc != 0:
+        return False, ("state did not change: want %s, readback=%s%s"
+                       % (want, "on" if enabled else "off",
+                          (" | " + msg[:200]) if msg else ""))
+    if enabled != bool(enable):
+        return False, ("want %s but readback=%s" % (want, "on" if enabled else "off"))
+    # ★ 切換後主動失效快取 → 下一輪輪詢立刻反映新狀態
+    _BT_CACHE["data"] = None
+    _BT_CACHE["ts"] = 0.0
+    return True, ("bluetooth %s" % ("on" if enabled else "off"))
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -4475,6 +4805,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                            "info": info},
                                           ensure_ascii=False),
                            "application/json")
+            elif path == "/bluetooth/state":
+                # ★ 輕量狀態端點：給 HA 的 command_line switch 輪詢。
+                #   ★ 內含 30 秒快取 → 避免每次輪詢都跑一次遠端 PowerShell。
+                self._send(200, json.dumps(bluetooth_state(),
+                                           ensure_ascii=False),
+                           "application/json")
             elif path == "/chrome/screenshot/state":
                 self._send(200, json.dumps(
                     {"screenshot_enabled": screenshot_enabled()}, ensure_ascii=False),
@@ -4614,6 +4950,39 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                        "config_file": STUDY_GUARD_CONFIG_FILE},
                                       ensure_ascii=False),
                            "application/json")
+            elif path == "/study/strict/toggle":
+                # ★ 嚴苛模式開關（2026-12-19）：開啟 → 判定非學業時
+                #   除了發聲，還直接關閉該分頁。
+                #   ★ 與 /study/toggle（一般監控，只有聲音）是兩個獨立開關。
+                #   ★ 參數用法與 /study/toggle 相同：enabled=true / enabled=false
+                #     （query 優先，其次 body；都不給 = 反轉目前狀態）。
+                raw = (q.get("enabled", [""])[0] or "").strip().lower()
+                if not raw:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if length:
+                        body = self.rfile.read(length).decode("utf-8", "ignore")
+                        body = body.strip()
+                        if "=" in body:
+                            bq = urllib.parse.parse_qs(body)
+                            raw = (bq.get("enabled", [""])[0] or "").strip().lower()
+                        else:
+                            raw = body.strip('"').lower()
+                if raw in ("", "toggle"):
+                    enabled = not study_guard_load_config().get("close_non_study")
+                elif raw in ("1", "true", "on", "yes", "enabled"):
+                    enabled = True
+                elif raw in ("0", "false", "off", "no", "disabled"):
+                    enabled = False
+                else:
+                    self._send(400, "bad enabled value\n")
+                    return
+                ok, msg = study_guard_save_config({"close_non_study": bool(enabled)})
+                self._send(200 if ok else 500,
+                           json.dumps({"ok": ok, "message": msg,
+                                       "close_non_study": bool(enabled),
+                                       "config_file": STUDY_GUARD_CONFIG_FILE},
+                                      ensure_ascii=False),
+                           "application/json")
             elif path == "/study/settings":
                 # ★ 設定端點（2026-12-19）：改提醒文字與音量。
                 #   HA 端用 rest_command POST（body 為 x-www-form-urlencoded）
@@ -4663,6 +5032,43 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                        "volume": cfg.get("volume"),
                                        "speak_interval": cfg.get("speak_interval"),
                                        "config_file": STUDY_GUARD_CONFIG_FILE},
+                                      ensure_ascii=False),
+                           "application/json")
+            elif path == "/bluetooth/toggle":
+                # ★ 藍牙 radio 開關（2026-12-19）。
+                #   參數用法與 /study/toggle 相同：enabled=true / enabled=false
+                #   （query 優先，其次 body；都不給 = 反轉目前狀態）。
+                #   ★ 只作用在「實體 radio」（USB\... 且 Present=True）。
+                #   ★ 這台機器沒有 radio（例如 .79 硬體不存在）→ 回 409，不假裝成功。
+                raw = (q.get("enabled", [""])[0] or "").strip().lower()
+                if not raw:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if length:
+                        body = self.rfile.read(length).decode("utf-8", "ignore")
+                        body = body.strip()
+                        if "=" in body:
+                            bq = urllib.parse.parse_qs(body)
+                            raw = (bq.get("enabled", [""])[0] or "").strip().lower()
+                        else:
+                            raw = body.strip('"').lower()
+                if raw in ("", "toggle"):
+                    st = bluetooth_state(force=True)
+                    want = not st.get("enabled")
+                elif raw in ("1", "true", "on", "yes", "enabled"):
+                    want = True
+                elif raw in ("0", "false", "off", "no", "disabled"):
+                    want = False
+                else:
+                    self._send(400, "bad enabled value\n")
+                    return
+                ok, msg = bluetooth_set(want)
+                st = bluetooth_state(force=True)
+                self._send(200 if ok else 409,
+                           json.dumps({"ok": ok, "message": msg,
+                                       "enabled": bool(st.get("enabled")),
+                                       "present": bool(st.get("present")),
+                                       "name": st.get("name", ""),
+                                       "instance_id": st.get("instance_id", "")},
                                       ensure_ascii=False),
                            "application/json")
             else:

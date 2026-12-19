@@ -83,6 +83,23 @@ def test_speak_interval():
     check("設定檔 33 + 環境變數 90 → 33（設定檔優先）",
           _wf({"enabled": True, "speak_interval": 33})["speak_interval"], 33.0)
     ns["_STUDY_DEFAULTS"]["speak_interval"] = ""
+
+    # ★ close_non_study（嚴苛模式）：預設 off → 一般監控只有聲音
+    check("預設 close_non_study = False",
+          _wf({"enabled": True})["close_non_study"], False)
+    check("明確開啟 → True",
+          _wf({"enabled": True, "close_non_study": True})["close_non_study"], True)
+    check("字串 'true' → True",
+          _wf({"enabled": True, "close_non_study": "true"})["close_non_study"], True)
+    check("字串 'false' → False",
+          _wf({"enabled": True, "close_non_study": "false"})["close_non_study"], False)
+    # 環境變數只當初始值 → 設定檔優先
+    ns["_STUDY_DEFAULTS"]["close_non_study"] = "on"
+    check("只有環境變數 on → True",
+          _wf({"enabled": True})["close_non_study"], True)
+    check("設定檔 false + 環境變數 on → False（設定檔優先）",
+          _wf({"enabled": True, "close_non_study": False})["close_non_study"], False)
+    ns["_STUDY_DEFAULTS"]["close_non_study"] = "off"
     if os.path.exists(tmp):
         os.unlink(tmp)
 
