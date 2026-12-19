@@ -17,6 +17,8 @@
 | 桌面截圖 | 抓遠端桌面畫面（可整體關閉，預設關閉） |
 | Windows 當喇叭 | 用 HA 的 TTS 把文字念出來，從遠端 PC 的喇叭播放 |
 | **學業提醒** | Chrome 目前分頁不是學業內容時，用喇叭說一句話（見下文） |
+| **嚴苛監控** | 獨立開關：開啟後提醒之外，**直接關閉被判為非學業的那一個分頁**（只關那一頁） |
+| **藍牙開關** | 開／關遠端電腦的藍牙 radio（立即生效，不需重開機） |
 
 ### 為什麼用「分頁索引」而不是標題來關閉？
 
@@ -172,6 +174,74 @@ data:
 
 ★ 英文關鍵字用「詞邊界」比對 → `exam` 不會誤判 `example.com`；
   中文用子字串比對（中文沒有空白分詞）。
+
+### 嚴苛監控（關閉分頁）
+
+除了開關與發聲頻率，還有一個**獨立的開關**控制要不要「直接關閉分頁」：
+
+| 模式 | 行為 |
+| --- | --- |
+| 一般監控（預設） | 只發聲提醒，**不動任何分頁** |
+| 嚴苛監控開啟 | 發聲提醒之後，**關閉被判為非學業的那一個分頁** |
+
+★ 嚴苛監控是**預設關閉**的獨立開關，與一般監控互不影響。
+★ 只關閉**那一個**分頁：不會關掉 Chrome 本體，也不會關掉其他分頁。
+★ 關閉分頁用分頁索引（index）定位，不靠標題比對 → 標題被網站改寫時不會關錯頁。
+★ 找不到目標分頁時**不動作**（寧可漏關，也不要關錯）。
+
+設定檔欄位：
+
+```json
+{
+  "enabled": true,
+  "close_non_study": false
+}
+```
+
+端點：
+
+```bash
+curl "http://<daemon>:8900/study/state"          # 看 enabled / close_non_study / speak_interval
+curl -X POST -d "enabled=true" \
+     "http://<daemon>:8900/study/strict/toggle"    # 開／關嚴苛監控
+```
+
+## 藍牙開關
+
+可以從 HA 開關遠端 Windows 電腦的藍牙 radio。
+
+```bash
+curl "http://<daemon>:8900/bluetooth/state"        # 目前狀態
+curl -X POST -d "enabled=true" \
+     "http://<daemon>:8900/bluetooth/toggle"        # 開／關
+```
+
+回應範例：
+
+```json
+{"ok": true, "present": true, "enabled": true, "state": "on",
+ "name": "Bluetooth", "instance_id": "USB\\VID_05AC&PID_828D\\..."}
+```
+
+- `present: false` = 這台機器**沒有藍牙硬體**（`state: "no_radio"`）→ 開關沒有作用。
+- `state`: `on` / `off` / `no_radio`。
+
+### ★ 為什麼走 WinRT 而不是 pnputil？
+
+實測 Windows 三種做法都試過：
+
+| 方法 | 結果 |
+| --- | --- |
+| `Set-PnpDevice` / `Enable-PnpDevice` | `HRESULT 0x80041001`（WMI 寫入失敗） |
+| `pnputil /disable-device` | Windows 回「需將系統重新開機才能完成」→ 不能當即時開關 |
+| `Windows.Devices.Radios.Radio.SetStateAsync()` | **立即生效**（Windows 設定面板背後的 API） |
+
+★ 所以實作走 WinRT → **開關不需要重開機**。
+
+★ 兩個實測踩到的坑：
+- `SetStateAsync` 回傳的 `IAsyncAction` **不能 await**（await 會拋錯，但操作其實已經生效）
+  → 實作改成「送出後輪詢回讀狀態」。
+- 狀態翻轉要 1～3 秒 → 輪詢最多 16 秒，確認翻轉才算成功。
 
 ### 什麼時候**不**提醒？
 

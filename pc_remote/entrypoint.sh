@@ -75,6 +75,9 @@ STUDY_GUARD_VOLUME_OPT=""
 STUDY_GUARD_SPEAK_INTERVAL_OPT=""
 STUDY_GUARD_EXTRA_STUDY_OPT=""
 STUDY_GUARD_EXTRA_NON_STUDY_OPT=""
+# ★ 嚴苛監控（預設 off）→ 開啟後，判定非學業時除了發聲，還直接關閉那一個分頁。
+#   ★ 只關該分頁 → 不關 Chrome 本體、不關其他分頁。
+STUDY_GUARD_CLOSE_NON_STUDY_OPT="off"
 
 # ★ 每台 PC 的 study guard 選項分別讀出（pc1_ / pc2_ 前綴）。
 load_study_opts() {
@@ -90,6 +93,7 @@ load_study_opts() {
     STUDY_GUARD_SPEAK_INTERVAL_OPT="$(read_opt "${prefix}study_guard_speak_interval" '')"
     STUDY_GUARD_EXTRA_STUDY_OPT="$(read_opt "${prefix}study_guard_extra_study" '')"
     STUDY_GUARD_EXTRA_NON_STUDY_OPT="$(read_opt "${prefix}study_guard_extra_non_study" '')"
+    STUDY_GUARD_CLOSE_NON_STUDY_OPT="$(read_opt "${prefix}study_guard_close_non_study" 'off')"
 }
 
 PIDS=""
@@ -138,6 +142,7 @@ start_daemon() {
     PC_STUDY_GUARD_SPEAK_INTERVAL="$STUDY_GUARD_SPEAK_INTERVAL_OPT" \
     PC_STUDY_GUARD_EXTRA_STUDY="$STUDY_GUARD_EXTRA_STUDY_OPT" \
     PC_STUDY_GUARD_EXTRA_NON_STUDY="$STUDY_GUARD_EXTRA_NON_STUDY_OPT" \
+    PC_STUDY_GUARD_CLOSE_NON_STUDY="$STUDY_GUARD_CLOSE_NON_STUDY_OPT" \
     python3 /app/pc_remote.py &
     return 0
 }

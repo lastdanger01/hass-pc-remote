@@ -1,5 +1,5 @@
 name: PC Remote
-version: "1.0.0"
+version: "1.1.0"
 slug: pc_remote
 description: >-
   遠端控制 Windows PC：列出 Chrome 分頁、單獨關閉任一分頁、開搜尋分頁、
@@ -77,6 +77,9 @@ options:
   # 額外的學業關鍵字 / 非學業關鍵字（逗號分隔）→ 自己擴充規則。
   pc1_study_guard_extra_study: ""
   pc1_study_guard_extra_non_study: ""
+  # ★ 嚴苛監控（預設 off）→ 開啟後，判定非學業時除了發聲，還直接關閉那一個分頁。
+  #   ★ 只關該分頁 → 不關 Chrome 本體、不關其他分頁。
+  pc1_study_guard_close_non_study: "off"
   pc2_study_guard: "off"
   pc2_study_guard_interval: "120"
   pc2_study_guard_cooldown: "1800"
@@ -87,6 +90,7 @@ options:
   pc2_study_guard_speak_interval: ""
   pc2_study_guard_extra_study: ""
   pc2_study_guard_extra_non_study: ""
+  pc2_study_guard_close_non_study: "off"
 # ★ 需要用到 Home Assistant API（音訊播放時呼叫 HA 的 TTS 取得音檔網址）
 homeassistant_api: true
 schema:
@@ -116,6 +120,7 @@ schema:
   pc1_study_guard_speak_interval: str
   pc1_study_guard_extra_study: str
   pc1_study_guard_extra_non_study: str
+  pc1_study_guard_close_non_study: str
   pc2_study_guard: str
   pc2_study_guard_interval: str
   pc2_study_guard_cooldown: str
@@ -126,3 +131,4 @@ schema:
   pc2_study_guard_speak_interval: str
   pc2_study_guard_extra_study: str
   pc2_study_guard_extra_non_study: str
+  pc2_study_guard_close_non_study: str
