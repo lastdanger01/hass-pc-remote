@@ -19,10 +19,20 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-sys.path.insert(0, ROOT)
 
-spec = importlib.util.spec_from_file_location(
-    "pc_remote", os.path.join(ROOT, "pc_remote.py"))
+# ★ 兩種目錄結構都要能跑：
+#   本機版 ha-addon-local_pc_remote/ → pc_remote.py 在根目錄
+#   公開版 hass-pc-remote/pc_remote/ → pc_remote.py 在子目錄
+_candidates = [
+    os.path.join(ROOT, "pc_remote.py"),
+    os.path.join(ROOT, "pc_remote", "pc_remote.py"),
+]
+_pc_path = next((c for c in _candidates if os.path.exists(c)), None)
+if _pc_path is None:
+    raise SystemExit("找不到 pc_remote.py（試過：%s）" % "、".join(_candidates))
+sys.path.insert(0, os.path.dirname(_pc_path))
+
+spec = importlib.util.spec_from_file_location("pc_remote", _pc_path)
 # ★ pc_remote.py 匯入時會讀一堆環境變數 → 給最小值避免爆炸
 os.environ.setdefault("PC_REMOTE_PORT", "18998")
 os.environ.setdefault("PC_TRANSPORT", "ssh")
