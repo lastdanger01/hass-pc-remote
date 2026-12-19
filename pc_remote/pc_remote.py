@@ -3844,6 +3844,9 @@ _STUDY_DEFAULTS = {
     "quiet_end": os.environ.get("PC_STUDY_GUARD_QUIET_END", "7"),
     "message": os.environ.get("PC_STUDY_GUARD_MESSAGE", ""),
     "volume": os.environ.get("PC_STUDY_GUARD_VOLUME", ""),
+    # ★ speak_interval：發聲頻率（單位：秒）→ 兩次提醒之間最短間隔。
+    #   空字串代表「沒指定」→ 往下走相容邏輯（見 load_config）。
+    "speak_interval": os.environ.get("PC_STUDY_GUARD_SPEAK_INTERVAL", ""),
     "extra_study": os.environ.get("PC_STUDY_GUARD_EXTRA_STUDY", ""),
     "extra_non_study": os.environ.get("PC_STUDY_GUARD_EXTRA_NON_STUDY", ""),
 }
@@ -3866,10 +3869,14 @@ def study_guard_load_config() -> dict:
     ★ 讀檔失敗 → 用環境變數預設（不要讓 daemon 因為設定檔壞掉而整個死掉）。
     """
     cfg = dict(_STUDY_DEFAULTS)
+    file_keys = set()
+    # ★ data 必須先初始化：讀檔失敗時後面仍會用到（取值來源）。
+    data = {}
     try:
         with open(STUDY_GUARD_CONFIG_FILE, "r", encoding="utf-8") as fh:
             data = json.load(fh)
         if isinstance(data, dict):
+            file_keys = set(data.keys())
             for key in cfg:
                 if key in data and data[key] is not None:
                     cfg[key] = data[key]
@@ -3893,6 +3900,41 @@ def study_guard_load_config() -> dict:
             out[key] = max(1.0, float(cfg.get(key)))
         except (TypeError, ValueError):
             out[key] = default
+
+    # ★ speak_interval（發聲頻率，單位秒）→ 兩次提醒之間的最短間隔。
+    #   ★ 優先序：
+    #     1) 設定檔的 speak_interval（使用者從 HA 端改的就是這個 → 最高優先）
+    #     2) 環境變數 PC_STUDY_GUARD_SPEAK_INTERVAL（add-on 選項 → 初始值）
+    #     3) 預設 60 秒
+    #   ★ 為什麼設定檔優先於環境變數：
+    #     環境變數是「啟動時的初始值」，但使用者可以在 HA 端隨時改。
+    #     → 若環境變數優先 → HA 端改了會被蓋回去（實測踩到：
+    #       寫入 33 卻讀回 90，因為環境變數是 90）。
+    #     → 設定檔是「執行期最新狀態」→ 必須優先。
+    #   ★ 為什麼不沿用舊的 cooldown：
+    #     舊設定檔的 cooldown=1800 是「30 分鐘才念一次」，
+    #     若拿它當 speak_interval 的 fallback → 使用者要求「預設 60 秒」
+    #     卻拿到 30 分鐘 → 設定看起來沒生效。
+    #     → cooldown 欄位保留（不再當門檻），門檻一律由 speak_interval 決定。
+    _si = None
+    if "speak_interval" in file_keys:
+        try:
+            # ★ 要從「檔案原始內容」取值，不是從 cfg（cfg 已被環境變數預設填滿）。
+            #   否則環境變數 90 會蓋掉檔案裡的 33。
+            _si = float(data.get("speak_interval"))
+        except (TypeError, ValueError):
+            _si = None
+    if _si is None:
+        env_si = str(_STUDY_DEFAULTS.get("speak_interval") or "").strip()
+        if env_si:
+            try:
+                _si = float(env_si)
+            except ValueError:
+                _si = None
+    if _si is None:
+        _si = 60.0
+    # 最小 1 秒 → 0 或負數會變成「無限速轟炸」
+    out["speak_interval"] = max(1.0, _si)
     for key, default in (("quiet_start", 23), ("quiet_end", 7)):
         try:
             out[key] = int(float(cfg.get(key)))
@@ -3905,6 +3947,55 @@ def study_guard_load_config() -> dict:
         except ValueError:
             out["volume"] = None
     return out
+
+
+def study_guard_save_config(patch: dict) -> tuple[bool, str]:
+    """把設定寫回設定檔（原子寫）。
+
+    ★ 為什麼要寫回檔案而不是只放記憶體：
+      daemon 的設定是「執行期讀檔」→ 寫完檔下一輪檢查就生效，
+      不需要重啟容器，也不需要重新載入 HA 端的自訂整合。
+    ★ 原子寫（tmp + rename）：
+      背景迴圈可能在同一瞬間讀這個檔 → 避免讀到寫到一半的爛檔。
+    ★ 保留其他既有欄位（interval / cooldown / message ...）：
+      只改 enabled 不要把使用者的其他設定洗掉。
+    """
+    data = {}
+    try:
+        with open(STUDY_GUARD_CONFIG_FILE, "r", encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if isinstance(loaded, dict):
+            data = loaded
+    except (OSError, ValueError):
+        data = {}
+    data.update(patch)
+    try:
+        os.makedirs(os.path.dirname(STUDY_GUARD_CONFIG_FILE), exist_ok=True)
+        tmp = STUDY_GUARD_CONFIG_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, STUDY_GUARD_CONFIG_FILE)
+    except OSError as err:
+        return False, "failed to write config: %s" % err
+    return True, "saved"
+
+
+def study_guard_set_enabled(enabled: bool) -> tuple[bool, str]:
+    """開／關學業提醒（Chrome 監控）。
+
+    ★ 關掉時的行為（重點）：
+      study_guard_check() 會在讀 Chrome 之前就 return
+      → 背景迴圈完全不會去掃描遠端 Chrome
+      → 不只有「不發聲」，連讀分頁的負載都一起省掉。
+    ★ 開啟時：下一輪檢查（最多 interval 秒）就恢復。
+    """
+    ok, msg = study_guard_save_config({"enabled": bool(enabled)})
+    if not ok:
+        return False, msg
+    state = "enabled" if enabled else "disabled"
+    sys.stderr.write("[pc-remote] study guard: %s (%s)\n"
+                     % (state, STUDY_GUARD_CONFIG_FILE))
+    return True, state
 
 
 # ★ 執行期狀態（供 /study/status 查詢）
@@ -4023,7 +4114,10 @@ def study_guard_check(force=False):
     #   ★ 用「分頁簽章」而不是純時間：同一個分頁不重複念，
     #     換了別的非學業分頁 → 可以馬上念（真的在偷看新的東西）。
     signature = "%s|%s" % (title, url)
-    if not state.should_warn(signature, cfg.get("cooldown", 1800), now=now):
+    # ★ 間隔用 speak_interval（發聲頻率，秒）→ 使用者可在 HA 端直接改。
+    #   舊設定檔沒寫 speak_interval 時，load_config 已把 cooldown 帶進來 → 相容。
+    _gap = float(cfg.get("speak_interval") or 60.0)
+    if not state.should_warn(signature, _gap, now=now):
         _STUDY_STATE["skipped"] = "cooldown"
         return False, "冷卻中", {"status": verdict, "skipped": "cooldown"}
 
@@ -4077,12 +4171,40 @@ def study_guard_status():
         "quiet_end": cfg.get("quiet_end", 7),
         "message": cfg.get("message", ""),
         "volume": cfg.get("volume"),
+        "speak_interval": cfg.get("speak_interval", 60),
         "config_file": STUDY_GUARD_CONFIG_FILE,
         "current_tab_title": title,
         "current_tab_url": url,
         "classify": verdict,
         "rule": rule,
         "runtime": dict(_STUDY_STATE),
+    }
+
+
+def study_guard_state_brief():
+    """★ 只回傳開關狀態，不讀 Chrome（給 HA 的 rest switch 輪詢用）。
+
+    ★ 為什麼要另外做一個端點：
+      /study/status 會呼叫 chrome_state() → 觸發遠端 Windows 的 UIA 掃描
+      （約 12–14 秒，會在桌面彈隱藏視窗）。
+      開關本身只需要「on/off」→ 用這個輕量端點 → 零遠端負載。
+    ★ 開關關閉時更不能有任何遠端掃描 → 這個端點完全不做 chrome_state。
+    """
+    cfg = study_guard_load_config()
+    return {
+        "enabled": bool(cfg.get("enabled")),
+        "interval": cfg.get("interval", 120),
+        "cooldown": cfg.get("cooldown", 1800),
+        "quiet_hours": study_guard_quiet_time(cfg=cfg),
+        # ★ message / volume：提醒文字與音量（2026-12-19 加入）。
+        #   一起放在這個輕量端點 → HA 端不必打 /study/status（那會掃 Chrome）。
+        "message": cfg.get("message", ""),
+        "volume": cfg.get("volume"),
+        # ★ speak_interval：發聲頻率（秒）→ 兩次提醒之間的最短間隔。
+        "speak_interval": cfg.get("speak_interval", 60),
+        "config_file": STUDY_GUARD_CONFIG_FILE,
+        "warn_count": int(_STUDY_STATE.get("warn_count") or 0),
+        "last_warn_ts": float(_STUDY_STATE.get("last_warn_ts") or 0.0),
     }
 
 
@@ -4340,6 +4462,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send(200, json.dumps(study_guard_status(),
                                            ensure_ascii=False),
                            "application/json")
+            elif path == "/study/state":
+                # ★ 輕量狀態（不讀 Chrome）→ 給 HA 的 rest switch 輪詢。
+                #   開關輪詢不能觸發遠端 UIA 掃描 → 這裡完全不碰遠端 Windows。
+                self._send(200, json.dumps(study_guard_state_brief(),
+                                           ensure_ascii=False),
+                           "application/json")
             elif path == "/study/check":
                 # ★ 手動觸發一次檢查（force=True → 穿透 TTL 快取）。
                 ok, msg, info = study_guard_check(force=True)
@@ -4430,6 +4558,113 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self._send(400, "missing cmd")
                     return
                 self._send(200, run_cmd(cmd) + "\n")
+            else:
+                self._send(404, "not found\n")
+        except Exception as e:  # noqa: BLE001
+            self._send(500, f"ERROR: {e}\n")
+
+    def do_POST(self):
+        """★ POST 端點（目前只有學業監控開關）。
+
+        ★ 為什麼需要 do_POST：
+          HA 內建的 rest switch 只支援 post / put / patch
+          （SUPPORT_REST_METHODS = ["post", "put", "patch"]）→ 沒有 GET 的寫入路徑。
+          → 開關必須走 POST。
+        ★ 開關本身狀態由 state_resource（GET /study/status）讀取，
+          POST 只負責寫入設定 → 兩邊都是 daemon 端，不用 HA 端自訂整合。
+        """
+        if not self._auth_ok():
+            self._send(403, "forbidden")
+            return
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        path = u.path.rstrip("/") or "/"
+
+        try:
+            if path == "/study/toggle":
+                # ★ 狀態來源：query 的 enabled 參數。
+                #   HA 的 rest switch 會把 body_on / body_off 當作請求主體送出
+                #   （內容像 "enabled=true"）→ 兩種都接受（query 優先，其次 body）。
+                raw = (q.get("enabled", [""])[0] or "").strip().lower()
+                if not raw:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if length:
+                        body = self.rfile.read(length).decode("utf-8", "ignore")
+                        body = body.strip()
+                        # ★ body 可能是 "enabled=true" 這種 key=value 形式
+                        #   → 用 parse_qs 取出 key 的值。
+                        if "=" in body:
+                            bq = urllib.parse.parse_qs(body)
+                            raw = (bq.get("enabled", [""])[0] or "").strip().lower()
+                        else:
+                            raw = body.strip('"').lower()
+                if raw in ("", "toggle"):
+                    enabled = not study_guard_load_config().get("enabled")
+                elif raw in ("1", "true", "on", "yes", "enabled"):
+                    enabled = True
+                elif raw in ("0", "false", "off", "no", "disabled"):
+                    enabled = False
+                else:
+                    self._send(400, "bad enabled value\n")
+                    return
+                ok, msg = study_guard_set_enabled(enabled)
+                self._send(200 if ok else 500,
+                           json.dumps({"ok": ok, "message": msg,
+                                       "enabled": enabled,
+                                       "config_file": STUDY_GUARD_CONFIG_FILE},
+                                      ensure_ascii=False),
+                           "application/json")
+            elif path == "/study/settings":
+                # ★ 設定端點（2026-12-19）：改提醒文字與音量。
+                #   HA 端用 rest_command POST（body 為 x-www-form-urlencoded）
+                #   → 欄位：message=<文字>、volume=<0.0~1.0>
+                #   ★ 只寫允許的欄位 → 不會蓋掉 enabled / interval / cooldown。
+                #   ★ 寫回同一個設定檔 → 下一輪檢查直接生效，不需重啟。
+                length = int(self.headers.get("Content-Length") or 0)
+                raw_body = ""
+                if length:
+                    raw_body = self.rfile.read(length).decode("utf-8", "ignore")
+                fields = urllib.parse.parse_qs(raw_body or "")
+                # query 參數也接受（方便 curl 測試）
+                for k, v in q.items():
+                    fields.setdefault(k, v)
+
+                patch = {}
+                msg_text = (fields.get("message", [""])[0] or "").strip()
+                if msg_text:
+                    patch["message"] = msg_text
+                vol_raw = (fields.get("volume", [""])[0] or "").strip()
+                if vol_raw:
+                    try:
+                        vol = float(vol_raw)
+                    except ValueError:
+                        self._send(400, "bad volume\n")
+                        return
+                    patch["volume"] = max(0.0, min(1.0, vol))
+                # ★ speak_interval：發聲頻率（單位秒）。
+                #   最小 1 秒 → 不接受 0 或負數（否則會變成無限速轟炸）。
+                si_raw = (fields.get("speak_interval", [""])[0] or "").strip()
+                if si_raw:
+                    try:
+                        si = float(si_raw)
+                    except ValueError:
+                        self._send(400, "bad speak_interval\n")
+                        return
+                    patch["speak_interval"] = max(1.0, si)
+                if not patch:
+                    self._send(400, "nothing to update\n")
+                    return
+                ok, msg = study_guard_save_config(patch)
+                cfg = study_guard_load_config()
+                self._send(200 if ok else 500,
+                           json.dumps({"ok": ok, "message": msg,
+                                       "enabled": bool(cfg.get("enabled")),
+                                       "text": cfg.get("message", ""),
+                                       "volume": cfg.get("volume"),
+                                       "speak_interval": cfg.get("speak_interval"),
+                                       "config_file": STUDY_GUARD_CONFIG_FILE},
+                                      ensure_ascii=False),
+                           "application/json")
             else:
                 self._send(404, "not found\n")
         except Exception as e:  # noqa: BLE001

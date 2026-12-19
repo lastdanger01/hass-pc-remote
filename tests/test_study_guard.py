@@ -35,6 +35,58 @@ def check(name, got, want):
         print("  FAIL %s: got=%r want=%r" % (name, got, want))
 
 
+def test_speak_interval():
+    """發聲頻率（speak_interval）的正規化。
+
+    ★ 這支測試直接驗 pc_remote.py 裡的 load_config 邏輯
+      → 抽出那一段程式碼來跑（避免 import 整個 daemon 造成副作用）。
+    """
+    print("[發聲頻率]")
+    import json as _json
+    import tempfile as _tf
+
+    ROOT_DIR = ROOT
+    src = open(os.path.join(ROOT_DIR, "pc_remote", "pc_remote.py"), encoding="utf-8").read()
+    ns = {"os": os, "json": _json}
+    d_start = src.index("_STUDY_DEFAULTS = {")
+    d_end = src.index("# ★ 執行期設定（每次檢查前重讀 → 改檔即生效）")
+    exec(src[d_start:d_end], ns)
+    exec(src[src.index("def _truthy(value)"):
+             src.index("def study_guard_save_config")], ns)
+    load = ns["study_guard_load_config"]
+
+    tmp = _tf.mktemp(suffix=".json")
+    ns["STUDY_GUARD_CONFIG_FILE"] = tmp
+
+    def _wf(d):
+        with open(tmp, "w", encoding="utf-8") as fh:
+            _json.dump(d, fh)
+        return load()
+
+    check("預設 60 秒", _wf({"enabled": True})["speak_interval"], 60.0)
+    check("舊檔只有 cooldown → 仍 60",
+          _wf({"enabled": True, "cooldown": 1800})["speak_interval"], 60.0)
+    check("指定 30 秒", _wf({"enabled": True, "speak_interval": 30})["speak_interval"], 30.0)
+    check("指定 45 秒", _wf({"enabled": True, "speak_interval": 45})["speak_interval"], 45.0)
+    check("0 → 夾到 1", _wf({"enabled": True, "speak_interval": 0})["speak_interval"], 1.0)
+    check("負數 → 夾到 1", _wf({"enabled": True, "speak_interval": -5})["speak_interval"], 1.0)
+    ns["STUDY_GUARD_CONFIG_FILE"] = os.path.join(_tf.gettempdir(), "nope_xyz.json")
+    check("檔案不存在 → 60", load()["speak_interval"], 60.0)
+    # ★ 測完要改回來 → 否則後面的 _wf 寫 tmp 但 load 讀別的檔 → 結果錯亂
+    ns["STUDY_GUARD_CONFIG_FILE"] = tmp
+
+    # ★ 環境變數 vs 設定檔：設定檔必須優先
+    #   （實測踩到：環境變數 90 + 寫入 33 → 讀回 90 → HA 端改了沒用）
+    ns["_STUDY_DEFAULTS"]["speak_interval"] = "90"
+    check("只有環境變數 90 → 90",
+          _wf({"enabled": True})["speak_interval"], 90.0)
+    check("設定檔 33 + 環境變數 90 → 33（設定檔優先）",
+          _wf({"enabled": True, "speak_interval": 33})["speak_interval"], 33.0)
+    ns["_STUDY_DEFAULTS"]["speak_interval"] = ""
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+
+
 def test_host():
     print("[host 解析]")
     check("no scheme", sg._host_of("youtube.com/watch?v=1"), "youtube.com")
@@ -48,9 +100,23 @@ def test_host():
 
 def test_classify():
     print("[分類]")
-    # 學業優先於非學業網域：YouTube 上看教學 → 學業
-    check("yt lecture = study",
+    # ★ 2026-12-18 使用者要求：「只要是 youtube 就會觸發」
+    #   → YouTube 最高優先於學業關鍵字（教學影片也要念）。
+    check("yt lecture = non_study",
           sg.classify("Python 教學 完整課程", "youtube.com/watch?v=1")[0],
+          sg.STATUS_NON_STUDY)
+    check("youtu.be = non_study",
+          sg.classify("教學", "youtu.be/abc")[0],
+          sg.STATUS_NON_STUDY)
+    check("music.youtube = non_study",
+          sg.classify("教學", "music.youtube.com/watch?v=1")[0],
+          sg.STATUS_NON_STUDY)
+    check("youtube-nocookie = non_study",
+          sg.classify("教學", "www.youtube-nocookie.com/embed/1")[0],
+          sg.STATUS_NON_STUDY)
+    # ★ 非 YouTube 的教學頁仍是學業（沒有被新規則影響）
+    check("other site lecture = study",
+          sg.classify("Python 教學 完整課程", "some-courses.example.org/x")[0],
           sg.STATUS_STUDY)
     # 純娛樂影片 → 非學業
     check("yt drama = non_study",
@@ -84,10 +150,15 @@ def test_classify():
           sg.classify("LINE 聊天", "web.line.me")[0],
           sg.STATUS_UNKNOWN)
     # 使用者自訂關鍵字優先
-    check("extra study",
-          sg.classify("密室逃脫", "youtube.com/watch?v=x",
+    # ★ 例外：YouTube 屬於「一律非學業」→ 連使用者自訂的學業關鍵字也蓋不掉。
+    check("extra study on non-yt",
+          sg.classify("密室逃脫", "example.com/watch?v=x",
                       extra_study="密室逃脫")[0],
           sg.STATUS_STUDY)
+    check("yt beats extra study",
+          sg.classify("密室逃脫", "youtube.com/watch?v=x",
+                      extra_study="密室逃脫")[0],
+          sg.STATUS_NON_STUDY)
     check("extra non study",
           sg.classify("我的部落格", "myblog.example.com",
                       extra_non_study="我的部落格")[0],
@@ -216,6 +287,7 @@ def test_split_keywords():
 
 def main():
     print("=== study guard 測試 ===")
+    test_speak_interval()
     test_host()
     test_classify()
     test_keyword_boundary()

@@ -72,6 +72,8 @@ options:
   pc1_study_guard_message: ""
   # 音量：留空 = 不覆寫，使用者自己的音量拉桿值。
   pc1_study_guard_volume: ""
+  # 發聲頻率（單位：秒）→ 兩次提醒之間的最短間隔。留空 = 預設 60 秒。
+  pc1_study_guard_speak_interval: ""
   # 額外的學業關鍵字 / 非學業關鍵字（逗號分隔）→ 自己擴充規則。
   pc1_study_guard_extra_study: ""
   pc1_study_guard_extra_non_study: ""
@@ -82,6 +84,7 @@ options:
   pc2_study_guard_quiet_end: "7"
   pc2_study_guard_message: ""
   pc2_study_guard_volume: ""
+  pc2_study_guard_speak_interval: ""
   pc2_study_guard_extra_study: ""
   pc2_study_guard_extra_non_study: ""
 # ★ 需要用到 Home Assistant API（音訊播放時呼叫 HA 的 TTS 取得音檔網址）
@@ -110,6 +113,7 @@ schema:
   pc1_study_guard_quiet_end: str
   pc1_study_guard_message: str
   pc1_study_guard_volume: str
+  pc1_study_guard_speak_interval: str
   pc1_study_guard_extra_study: str
   pc1_study_guard_extra_non_study: str
   pc2_study_guard: str
@@ -119,5 +123,6 @@ schema:
   pc2_study_guard_quiet_end: str
   pc2_study_guard_message: str
   pc2_study_guard_volume: str
+  pc2_study_guard_speak_interval: str
   pc2_study_guard_extra_study: str
   pc2_study_guard_extra_non_study: str

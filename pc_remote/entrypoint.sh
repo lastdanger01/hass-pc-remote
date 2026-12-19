@@ -71,6 +71,8 @@ STUDY_GUARD_QUIET_START_OPT="23"
 STUDY_GUARD_QUIET_END_OPT="7"
 STUDY_GUARD_MESSAGE_OPT=""
 STUDY_GUARD_VOLUME_OPT=""
+# ★ 發聲頻率（單位：秒）→ 兩次提醒之間的最短間隔。留空 = 用預設 60 秒。
+STUDY_GUARD_SPEAK_INTERVAL_OPT=""
 STUDY_GUARD_EXTRA_STUDY_OPT=""
 STUDY_GUARD_EXTRA_NON_STUDY_OPT=""
 
@@ -85,6 +87,7 @@ load_study_opts() {
     STUDY_GUARD_QUIET_END_OPT="$(read_opt "${prefix}study_guard_quiet_end" '7')"
     STUDY_GUARD_MESSAGE_OPT="$(read_opt "${prefix}study_guard_message" '')"
     STUDY_GUARD_VOLUME_OPT="$(read_opt "${prefix}study_guard_volume" '')"
+    STUDY_GUARD_SPEAK_INTERVAL_OPT="$(read_opt "${prefix}study_guard_speak_interval" '')"
     STUDY_GUARD_EXTRA_STUDY_OPT="$(read_opt "${prefix}study_guard_extra_study" '')"
     STUDY_GUARD_EXTRA_NON_STUDY_OPT="$(read_opt "${prefix}study_guard_extra_non_study" '')"
 }
@@ -132,6 +135,7 @@ start_daemon() {
     PC_STUDY_GUARD_QUIET_END="$STUDY_GUARD_QUIET_END_OPT" \
     PC_STUDY_GUARD_MESSAGE="$STUDY_GUARD_MESSAGE_OPT" \
     PC_STUDY_GUARD_VOLUME="$STUDY_GUARD_VOLUME_OPT" \
+    PC_STUDY_GUARD_SPEAK_INTERVAL="$STUDY_GUARD_SPEAK_INTERVAL_OPT" \
     PC_STUDY_GUARD_EXTRA_STUDY="$STUDY_GUARD_EXTRA_STUDY_OPT" \
     PC_STUDY_GUARD_EXTRA_NON_STUDY="$STUDY_GUARD_EXTRA_NON_STUDY_OPT" \
     python3 /app/pc_remote.py &

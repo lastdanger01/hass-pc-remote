@@ -7,9 +7,14 @@
   - 分類規則放公開版 add-on → 保持通用，不含任何使用者個人資訊。
 
 ★ 判定順序（這個順序很重要）：
-  1. 先看「學業關鍵字」→ 命中就算學業
+  0. 先看「一律非學業網域」→ 命中就是非學業（★ 優先於學業關鍵字）
+     ★ 2026-12-18 使用者要求：只要是 YouTube 就會觸發，
+       連 YouTube 上的教學影片也要念。
+     ★ 所以這一層必須放在「學業關鍵字」之前，
+       否則標題裡有「教學」「課程」就會被第 1 步擋掉 → 不會提醒。
+  1. 再看「學業關鍵字」→ 命中就算學業
      ★ 即使網域在非學業清單也算學業。
-     例：YouTube 上看「Python 教學」→ 學業（不是偷看娛樂）。
+     例：說明影片網站看「Python 教學」→ 學業（不是偷看娛樂）。
   2. 再看「非學業網域」→ 命中就算非學業
   3. 再看「非學業關鍵字」→ 命中就算非學業
   4. 都不命中 → unknown（保守起見不動作）
@@ -72,6 +77,19 @@ STUDY_KEYWORDS: tuple[str, ...] = (
     "canvas.instructure", "classroom", "quizlet", "anki", "leetcode",
     "hackerrank", "codeforces", "w3schools", "stackoverflow",
     "notebook.google", "docs.google", "drive.google",
+)
+
+# ★ 「一律非學業」網域（★ 最高優先，會蓋過學業關鍵字）★
+# ★ 為什麼需要這一層：
+#   使用者 2026-12-18 明確要求「只要是 youtube 就會觸發」→
+#   YouTube 上的教學影片也算偷看，不因為標題有「教學」而放行。
+#   原本「學業關鍵字」優先 → 教學影片永遠不會被提醒 → 需求做不到。
+#   ★ 放最前面 → YouTube 一定被判 non_study。
+# ★ 比對方式同樣是主機名後綴 → www./m./music. 都算。
+ALWAYS_NON_STUDY_HOSTS: tuple[str, ...] = (
+    "youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
 )
 
 # ★ 非學業網域（含子網域比對）★
@@ -193,6 +211,11 @@ def classify(title: str | None = "",
     url_l = (url or "").strip().lower()
     blob = f"{title_l} {url_l}"
     host = _host_of(url_l)
+
+    # 0) 一律非學業網域（★ 最高優先，蓋過學業關鍵字）
+    for h in ALWAYS_NON_STUDY_HOSTS:
+        if host and (host == h or host.endswith("." + h)):
+            return STATUS_NON_STUDY, h
 
     # 1) 學業關鍵字（含使用者自訂）
     for kw in _split_keywords(extra_study) + list(STUDY_KEYWORDS):

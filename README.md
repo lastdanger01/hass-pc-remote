@@ -126,15 +126,21 @@ data:
 {
   "enabled": true,
   "interval": 300,
+  "speak_interval": 60,
   "cooldown": 1800,
   "quiet_start": 23,
   "quiet_end": 7,
-  "message": "請好好看書，不要再看"
+  "message": "請好好看書，不要再看",
+  "volume": 0.35
 }
 ```
 
 - 檔名裡的埠號對應被控電腦：`8900` = 第一台、`8901` = 第二台。
 - 兩個 daemon 各讀各的檔 → 兩台電腦的規則可以不同。
+- `speak_interval` = **發聲頻率**（單位秒）：兩次提醒之間的最短間隔，預設 60。
+  最小值 1 秒；設 0 或負數會被夾成 1。
+- `interval` = 檢查頻率（多久看一次 Chrome），`speak_interval` = 發聲頻率（多久才念一次）。
+  檢查很頻繁不代表會一直念。
 
 **方式二：用 add-on 選項**（會寫進 add-on 設定，變更會重啟 add-on）
 
@@ -142,7 +148,8 @@ data:
 | --- | --- |
 | `pc1_study_guard` | 開啟／關閉（`on` / `off`） |
 | `pc1_study_guard_interval` | 檢查間隔（秒，預設 120） |
-| `pc1_study_guard_cooldown` | 兩次提醒至少隔幾秒（預設 1800） |
+| `pc1_study_guard_speak_interval` | **發聲頻率**：兩次提醒之間最短隔幾秒（預設 60） |
+| `pc1_study_guard_cooldown` | 兩次提醒至少隔幾秒（預設 1800；新版以 `speak_interval` 為準） |
 | `pc1_study_guard_quiet_start` / `_quiet_end` | 安靜時段（台北時間，預設 23:00-07:00） |
 | `pc1_study_guard_message` | 要說的話 |
 | `pc1_study_guard_volume` | 音量；**留空 = 不覆寫**，沿用使用者自己的音量拉桿 |
